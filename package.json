@@ -8,10 +8,18 @@
     "dev": "node scripts/dev-server.mjs",
     "seed": "node scripts/generate-seed.mjs",
     "fake-bus": "node scripts/fake-bus.mjs",
-    "test": "node scripts/test-analysis.mjs"
+    "test": "node scripts/test-analysis.mjs",
+    "db:start": "supabase start",
+    "db:stop": "supabase stop",
+    "db:reset": "supabase db reset"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0"
+  },
+  "devDependencies": {
+    "supabase": "^3.5.0"
   }
 }

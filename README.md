@@ -40,7 +40,34 @@ node scripts/fake-bus.mjs BUS-F2 # another bus
 npm test                         # checks the analysis still works
 ```
 
-## Set up Supabase (the database)
+## Run everything locally with Supabase in Docker
+
+This runs the real Supabase stack (Postgres, REST API, auth) on your laptop, so you can test without a cloud account.
+
+1. Install and start [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+2. In this folder:
+
+```bash
+npm install
+npm run db:start     # first time downloads Supabase images (a few GB, 5 to 15 minutes)
+```
+
+It creates the tables from `supabase/migrations/` and loads `supabase/seed.sql` automatically. At the end it prints `API_URL` and a `service_role` key (Supabase's standard local key, safe to use on your laptop only).
+
+3. Create `.env.local`:
+
+```
+SUPABASE_URL=http://127.0.0.1:54321
+SUPABASE_SERVICE_ROLE_KEY=<the SERVICE_ROLE_KEY that db:start printed>
+INGEST_KEY=local-test-key
+```
+
+4. `npm run dev`, open http://localhost:3000. The pill at the top says "Live: Supabase".
+5. In another terminal: `node scripts/fake-bus.mjs BUS-B1 http://localhost:3000 local-test-key`. The yellow bus moves and new potholes appear within 5 seconds.
+
+Useful: `npm run db:reset` wipes the database and reloads the seed. `npm run db:stop` stops the containers. Supabase Studio (a web table editor) is at http://127.0.0.1:54323. To let the ESP32 reach your laptop, put both on the same WiFi and use `http://<laptop IP>:3000/api/ingest` as `SERVER_URL`.
+
+## Set up Supabase in the cloud
 
 1. Create a free project at [supabase.com](https://supabase.com). Region: Mumbai (ap-south-1) is closest.
 2. Open **SQL Editor**, paste all of `supabase/migrations/001_schema.sql`, press Run.

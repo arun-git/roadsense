@@ -90,10 +90,12 @@ void sendToServer() {
   if (WiFi.status() != WL_CONNECTED) { Serial.println("No WiFi, keeping data for later"); WiFi.reconnect(); return; }
 
   String body = "{\"bus_id\":\"" + String(BUS_ID) + "\",\"readings\":[" + readingsJson + "],\"potholes\":[" + potholesJson + "]}";
-  WiFiClientSecure client;
-  client.setInsecure();  // skips certificate checks: fine for a school project, not for a real product
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();  // skips certificate checks: fine for a school project, not for a real product
+  WiFiClient plainClient;        // for http:// (your laptop on the same WiFi)
   HTTPClient http;
-  http.begin(client, SERVER_URL);
+  if (String(SERVER_URL).startsWith("https")) http.begin(secureClient, SERVER_URL);
+  else http.begin(plainClient, SERVER_URL);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Key", DEVICE_KEY);
   int code = http.POST(body);
