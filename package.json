@@ -1,0 +1,17 @@
+{
+  "name": "roadsense-bengaluru",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RoadSense: school buses as road sensors. Pothole + congestion map, route overlap and bus sharing plan.",
+  "scripts": {
+    "dev": "node scripts/dev-server.mjs",
+    "seed": "node scripts/generate-seed.mjs",
+    "fake-bus": "node scripts/fake-bus.mjs",
+    "test": "node scripts/test-analysis.mjs"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0"
+  }
+}

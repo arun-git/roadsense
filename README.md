@@ -1,0 +1,122 @@
+# RoadSense Bengaluru
+
+School buses as road sensors. An ESP32 on each bus feels potholes and logs slow traffic. The dashboard maps them, finds where buses from different schools drive the same road at the same time, and works out what sharing buses would save.
+
+**Stack:** ESP32 (Arduino) → Vercel (API + website) → Supabase (Postgres database). Map: Google Maps if you add a key, otherwise OpenStreetMap with Leaflet. Plain JavaScript, no build step.
+
+> **Demo data is simulated.** Schools A to F, their 12 buses, routes, 5 days of GPS readings and pothole hits are made up by `scripts/generate-seed.mjs` and marked `is_simulated = true`. Road positions are hand-drawn and approximate. Say this clearly to the jury.
+
+## What is where
+
+| Folder / file | What it does | Who owns it |
+| --- | --- | --- |
+| `firmware/roadsense_esp32/` | Arduino sketch: reads MPU6050 + GPS, detects potholes, posts to the API | Hardware lead |
+| `api/ingest.js` | `POST /api/ingest`: the ESP32 sends data here | Software lead |
+| `api/data.js`, `api/config.js` | What the dashboard loads | Software lead |
+| `lib/store.js` | Talks to Supabase, or uses demo data if Supabase is not set up | Software lead |
+| `supabase/migrations/001_schema.sql` | Database tables, two views, security rules | Software lead |
+| `supabase/seed.sql` | Simulated demo rows (generated) | Data lead |
+| `public/` | The dashboard (HTML, CSS, JS) | Software lead |
+| `public/js/analysis.js` | Shared stretches, bus sharing plan, road health score | Data and pitch lead |
+| `public/js/basemap.js`, `data/world.mjs` | Road sketch, simulated schools, buses and routes | Data and pitch lead |
+| `scripts/` | Local server, seed generator, fake bus, tests | Everyone |
+
+## Run it on your laptop (5 minutes, no accounts)
+
+You need [Node.js](https://nodejs.org) 18 or newer.
+
+```bash
+npm install
+npm run dev          # open http://localhost:3000
+```
+
+With no Supabase settings it runs in **demo mode**: simulated data, and anything posted to `/api/ingest` is kept in memory until you stop the server.
+
+In a second terminal, pretend to be a bus:
+
+```bash
+npm run fake-bus                 # BUS-A1 drives its route; watch the yellow dot and new potholes
+node scripts/fake-bus.mjs BUS-F2 # another bus
+npm test                         # checks the analysis still works
+```
+
+## Set up Supabase (the database)
+
+1. Create a free project at [supabase.com](https://supabase.com). Region: Mumbai (ap-south-1) is closest.
+2. Open **SQL Editor**, paste all of `supabase/migrations/001_schema.sql`, press Run.
+3. Paste all of `supabase/seed.sql` and Run (about 600 KB; if the editor complains, use `psql "<connection string>" -f supabase/seed.sql`).
+4. **Project Settings → API**: copy the Project URL and the `service_role` key.
+5. Make `.env.local` from `.env.example` and fill in `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and an `INGEST_KEY` (any long random word). Restart `npm run dev`. The pill at the top now says "Live: Supabase".
+
+The `service_role` key can write anything. Keep it only in `.env.local` and Vercel, never in the ESP32 code, the browser or GitHub.
+
+## Deploy to Vercel
+
+1. Put this folder in a GitHub repo, then in Vercel: **Add New → Project → import the repo**. Framework preset: **Other**. Leave build command empty. Output directory is `public` (already set in `vercel.json`).
+2. **Settings → Environment Variables**: add `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `INGEST_KEY`, and optionally `GOOGLE_MAPS_API_KEY`. Redeploy.
+3. Open `https://your-app.vercel.app`. Test the API:
+
+```bash
+curl -X POST https://your-app.vercel.app/api/ingest \
+  -H "Content-Type: application/json" -H "X-Device-Key: YOUR_INGEST_KEY" \
+  -d '{"bus_id":"BUS-A1","potholes":[{"lat":12.9106,"lng":77.6958,"peak_g":1.3,"speed_kmh":18}]}'
+```
+
+Without Supabase variables, the Vercel site still works in demo mode, but posted data may vanish between requests because each serverless function has its own memory.
+
+## Google Maps (optional)
+
+1. [Google Cloud Console](https://console.cloud.google.com): create a project, enable **Maps JavaScript API**, create an API key.
+2. Restrict the key: **Application restrictions → Websites** → `your-app.vercel.app/*` and `localhost:3000/*`. This key is visible in the browser, so the restriction is what protects it.
+3. Add it as `GOOGLE_MAPS_API_KEY` in Vercel (or `.env.local`). To try a key without saving it: `http://localhost:3000/?gmaps=YOUR_KEY`.
+
+If the key is missing or Google rejects it, the dashboard falls back to OpenStreetMap by itself.
+
+## The ESP32
+
+Open `firmware/roadsense_esp32/roadsense_esp32.ino` in Arduino IDE. Install the libraries listed at the top, set WiFi, `SERVER_URL`, `DEVICE_KEY` (= `INGEST_KEY`) and `BUS_ID`. Set `TEST_WITHOUT_GPS = true` to test indoors. Tune `POTHOLE_G` on the cardboard bump track: too low and every speed breaker counts, too high and small potholes are missed.
+
+`BUS_ID` must exist in the `buses` table. To add your own bus, run in Supabase:
+
+```sql
+insert into schools (id, name, area, lat, lng, start_time, is_simulated)
+values ('SCH-OURS', 'Our School', 'Area', 12.90, 77.74, '08:00', false);
+insert into buses (id, school_id, label, capacity, students, is_simulated)
+values ('BUS-OURS-1', 'SCH-OURS', 'Route 1', 40, 30, false);
+```
+
+## The API
+
+`POST /api/ingest`, header `X-Device-Key`, JSON body:
+
+```json
+{
+  "bus_id": "BUS-A1",
+  "readings": [{ "recorded_at": "2026-12-10T02:05:10Z", "lat": 12.91, "lng": 77.69, "speed_kmh": 18.5, "accel_z_g": 1.02 }],
+  "potholes": [{ "recorded_at": "2026-12-10T02:05:12Z", "lat": 12.91, "lng": 77.69, "peak_g": 0.95, "speed_kmh": 17 }]
+}
+```
+
+`recorded_at` is optional (server time is used). Up to 500 rows per list. Points must be inside a box around Bengaluru.
+
+`GET /api/data` returns schools, buses, routes, `pothole_spots`, `congestion_cells`, `recent_events`, `live_buses`.
+
+## How the analysis works
+
+All in `public/js/analysis.js`; the numbers to play with are in `DEFAULTS`.
+
+- **Pothole spot:** jolts within about 11 to 15 m are one pothole. Confirmed after 2 hits. Severity by peak g: low < 0.8, medium < 1.2, high ≥ 1.2.
+- **Slow traffic:** share of GPS readings under 10 km/h in each ~110 m square, 6:00 to 9:30 am.
+- **Shared stretch:** each route is turned into a chain of ~165 m grid squares. Buses from 2+ schools that cross the same squares in the same direction within 20 minutes share that stretch.
+- **Merge:** two buses whose routes are at least half shared, schools ≤ 3 km apart by road, start times ≤ 25 minutes apart, and all students fit in the bigger bus. Saved km = shared km − drive between the schools.
+- **Shared shuttle:** a stretch ≥ 2 km used by 3+ buses: students transfer so only `ceil(students / seats)` buses drive it.
+- **Savings a year:** km × 2 trips × 220 days ÷ 4 km per litre × Rs 90 per litre; CO2 = 2.68 kg per litre. All editable on the Sharing plan tab.
+
+To change the simulation (more schools, different timings), edit `data/world.mjs`, then run `npm run seed` and re-run `seed.sql` in Supabase. `node scripts/generate-seed.mjs --snap` snaps routes to real roads using the free OSRM demo server (needs internet; untested from our build machine).
+
+## Ideas to extend
+
+- Pothole vs speed-breaker classifier (small ML model on the accelerometer trace): the stretch goal in the brief.
+- Replay a real recorded ride on the map.
+- Supabase Realtime instead of polling every 5 seconds.
+- Flood / water-level sensor (deferred).

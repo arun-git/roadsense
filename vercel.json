@@ -1,0 +1,6 @@
+{
+  "outputDirectory": "public",
+  "functions": {
+    "api/*.js": { "includeFiles": "public/demo-data.json" }
+  }
+}

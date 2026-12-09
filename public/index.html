@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoadSense Bengaluru</title>
+<meta name="claude:search" content="A live road dashboard for school buses around Whitefield and Sarjapur in Bengaluru. It maps potholes and slow traffic detected by bus sensors, shows where buses from different schools drive the same road at the same time, and estimates the buses, fuel and CO2 saved by sharing. Map with layer toggles, a side panel of shared stretches and a bus sharing plan with editable assumptions.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="band top">
+  <div class="brand">
+    <strong>RoadSense Bengaluru</strong>
+    <span class="pill sim" id="simPill">Simulated demo data</span>
+    <span class="pill" id="modePill">Loading</span>
+  </div>
+  <h1 id="headline">Reading the roads…</h1>
+  <p class="sub" id="subline">School buses as road sensors: potholes, slow traffic and shared routes around Whitefield and Sarjapur.</p>
+  <div class="kpis" id="kpis"></div>
+</header>
+
+<main class="band work">
+  <section class="mapcol">
+    <div class="layers" id="layers" role="group" aria-label="Map layers"></div>
+    <div class="mapbox"><div id="map"></div><div class="legend" id="legend"></div></div>
+  </section>
+  <aside class="panel">
+    <nav class="tabs" role="tablist" id="tabs">
+      <button role="tab" data-tab="shared" aria-selected="true">Shared roads</button>
+      <button role="tab" data-tab="plan">Sharing plan</button>
+      <button role="tab" data-tab="potholes">Potholes</button>
+      <button role="tab" data-tab="live">Live</button>
+    </nav>
+    <div class="tabbody" id="tab-shared"></div>
+    <div class="tabbody" id="tab-plan" hidden></div>
+    <div class="tabbody" id="tab-potholes" hidden></div>
+    <div class="tabbody" id="tab-live" hidden></div>
+  </aside>
+</main>
+
+<footer class="band foot">
+  <p id="dataNote">Schools A to F, their buses, routes, GPS readings and pothole hits are simulated for the demo. Road positions are approximate.</p>
+  <details>
+    <summary>How the numbers are worked out</summary>
+    <ul>
+      <li><b>Pothole:</b> the ESP32 sees a vertical jolt above 0.5 g. Jolts within about 11 to 15 m are one pothole; it is confirmed once hit 2 or more times. Severity: low under 0.8 g, medium under 1.2 g, high above.</li>
+      <li><b>Slow traffic:</b> GPS speed under 10 km/h, counted in squares of about 110 m during 6:00 to 9:30 am.</li>
+      <li><b>Road health:</b> 100, minus up to 50 for potholes (10 per pothole per km) and up to 50 for delay (the share of slow readings). Good 70+, fair 40 to 69, poor under 40.</li>
+      <li><b>Shared stretch:</b> buses from 2 or more schools drive the same road, in the same direction, within the time window.</li>
+      <li><b>Merge:</b> two buses whose routes are at least half shared, schools at most 3 km apart by road, start times within 25 minutes, and all students fit in the bigger bus. Saved km = shared km minus the drive between the two schools.</li>
+      <li><b>Shared shuttle:</b> on a stretch of 2 km or more used by 3 or more buses, students change to as few buses as their numbers need. Saved km = buses removed x stretch length.</li>
+    </ul>
+  </details>
+  <details>
+    <summary>Load your own data</summary>
+    <p>Paste JSON in the same shape as <code>demo-data.json</code> (schools, buses, routes, pothole_spots, congestion_cells). It stays in this browser tab only.</p>
+    <textarea id="pasteBox" rows="5" spellcheck="false" aria-label="Your data as JSON"></textarea>
+    <div class="row"><button id="pasteLoad" class="btn">Load this data</button><span id="pasteMsg" class="muted"></span></div>
+  </details>
+</footer>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
