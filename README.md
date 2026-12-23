@@ -19,6 +19,8 @@ School buses as road sensors. An ESP32 on each bus feels potholes and logs slow 
 | `public/` | The dashboard (HTML, CSS, JS) | Software lead |
 | `public/js/analysis.js` | Shared stretches, bus sharing plan, road health score | Data and pitch lead |
 | `public/js/basemap.js`, `data/world.mjs` | Road sketch, simulated schools, buses and routes | Data and pitch lead |
+| `ml/` | Trains the pothole vs speed-breaker model ([guide](ml/README.md)) | Data lead |
+| `firmware/roadsense_recorder/` | Arduino sketch that records rides for training | Hardware lead |
 | `scripts/` | Local server, seed generator, fake bus, tests | Everyone |
 
 ## Run it on your laptop (5 minutes, no accounts)
@@ -143,7 +145,7 @@ To change the simulation (more schools, different timings), edit `data/world.mjs
 
 ## Ideas to extend
 
-- Pothole vs speed-breaker classifier (small ML model on the accelerometer trace): the stretch goal in the brief.
+- Pothole vs speed-breaker classifier: a first version is in [`ml/`](ml/README.md). Next: record your own rides, retrain, then connect it to the main sketch.
 - Replay a real recorded ride on the map.
 - Supabase Realtime instead of polling every 5 seconds.
 - Flood / water-level sensor (deferred).
