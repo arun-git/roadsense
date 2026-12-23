@@ -1,3 +1,6 @@
 node_modules
 .env.local
 .vercel
+ml/data/
+ml/recordings/
+__pycache__/
