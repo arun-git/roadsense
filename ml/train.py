@@ -1,157 +1,169 @@
-"""Train the RoadSense jolt classifier: smooth road, pothole or speed breaker.
+"""Train the RoadSense jolt model: smooth road, pothole or speed breaker.
 
-    python ml/train.py                       public data only
+    python ml/train.py                       public data only (a few minutes)
     python ml/train.py ml/recordings/*.csv   public data + your own rides (from record.py)
 
-Prints honest test scores, then writes ml/pothole_model.h for the ESP32.
-
-Public data: M. R. Carlos et al., "Evaluation of Detection Approaches for Road
-Anomalies Based on Accelerometer Readings", IEEE T-ITS 2018,
-https://github.com/ricardo-carlos/SVMZ (downloaded on first run, not copied into our repo).
+Prints test scores on vehicles the model never saw, then writes ml/pothole_model.h.
 """
-import csv
-import glob
-import json
-import subprocess
 import sys
-import warnings
 from pathlib import Path
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+import torch
+from torch import nn
 
-# scikit-learn is renaming the C setting; both names give the same model.
-warnings.filterwarnings("ignore", category=FutureWarning, module="sklearn")
+import roadsense_data as data
 
 HERE = Path(__file__).parent
-DATA = HERE / "data" / "SVMZ"
-CLASSES = ["smooth", "pothole", "breaker"]
-# Spanish labels: Bache = pothole, Bordo = speed bump, Boyas = metal road studs
-PUBLIC_LABELS = {"Normal": 0, "Bache": 1, "Bordo": 2, "Boyas": 2}
-RATE = 50    # samples per second
-WIN = 64     # samples the model looks at: 1.28 s around the biggest jolt
+NETS = 5                 # five small networks vote together
+# Best settings out of the 289 versions we compared in December 2026
+EPOCHS, BATCH, LEARN_RATE = 40, 128, 0.01
+CHANNELS = [5, 16, 32, 32, 32]
+# Never used while we compared models: one vehicle, one stud recorder, two drives from each country
+EXAM = {"chevy_dr_martinez", "studs_ricardo", "vermont_3", "vermont_4", "india_3", "india_4"}
 
 
-def cut_window(a):
-    """64 samples of [x, y, z] (in g) around the biggest vertical jolt."""
-    peak = int(np.abs(a[:, 2] - 1).argmax())
-    start = max(0, min(peak - WIN // 2, len(a) - WIN))
-    w = a[start:start + WIN]
-    return np.pad(w, ((0, WIN - len(w)), (0, 0)), mode="edge")
+def model_input(w, bg):
+    """5 signals: up-down and sideways shake, in g and compared with the usual shaking."""
+    z = w[:, :, 2] - 1
+    side = w[:, :, :2] - w[:, :, :2].mean(1, keepdim=True)
+    h = torch.sqrt((side ** 2).sum(2) + 1e-8)
+    b = bg[:, None]
+    return torch.stack([z * 5, h * 5, z / b / 6, h / b / 6, (torch.log(b) * 0.5 + 1.5).expand_as(z)], 1)
 
 
-def features(w):
-    """Turn a window into 20 numbers. pothole_model.h does the same sums in the same order."""
-    z = w[:, 2] - 1                       # 0 = just gravity
-    az, step = np.abs(z), np.abs(np.diff(z))
-    slow = np.convolve(z, np.ones(5) / 5, "same")   # the slow rocking
-    fast = z - slow                                 # the sharp rattle
-    side = w[:, :2] - w[:, :2].mean(axis=0)
-    h = np.hypot(side[:, 0], side[:, 1])            # sideways / forward shake
-    return [
-        z.max(), z.min(), az.max(), z.std(), az.mean(), step.max(), step.mean(),
-        (az > 0.15).mean(), (az > 0.30).mean(), (z[1:] * z[:-1] < 0).mean(),
-        (z.argmax() - z.argmin()) / WIN, z.max() + z.min(),
-        slow.max(), slow.min(), slow.std(), fast.std(),
-        h.max(), h.mean(), h.std(), h.max() / (az.max() + 0.05),
-    ]
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.ModuleList(nn.Conv1d(a, b, 3, padding=1) for a, b in zip(CHANNELS, CHANNELS[1:]))
+        self.norm = nn.ModuleList(nn.BatchNorm1d(c) for c in CHANNELS[1:])
+        self.drop, self.out = nn.Dropout(0.1), nn.Linear(2 * CHANNELS[-1], 3)
+
+    def forward(self, x):
+        for conv, norm in zip(self.conv, self.norm):
+            x = nn.functional.max_pool1d(torch.relu(norm(conv(x))), 2)
+        return self.out(self.drop(torch.cat([x.mean(2), x.amax(2)], 1)))
 
 
-def load_public():
-    """One row per UNIQUE clip. The dataset reuses 240 clips 5,024 times across its
-    training and test files, so its own split would test on clips already seen."""
-    if not DATA.exists():
-        DATA.parent.mkdir(exist_ok=True)
-        subprocess.run(["git", "clone", "--depth", "1",
-                        "https://github.com/ricardo-carlos/SVMZ", str(DATA)], check=True)
-    clips = {}
-    for f in sorted(glob.glob(str(DATA / "Caminos" / "T*" / "*.json"))):
-        d = json.load(open(f, encoding="utf-8"))
-        a = np.c_[d["rot_acc_x"], d["rot_acc_y"], d["rot_acc_z"]] / 9.81
-        pos = 0
-        for m in d["metadata"]["samples"]:
-            clips.setdefault(m["sample_uuid"], (a[pos:pos + m["length"]], m))
-            pos += m["length"]
-    X = [features(cut_window(a)) for a, _ in clips.values()]
-    y = [PUBLIC_LABELS[m["type"]] for _, m in clips.values()]
-    vehicle = [m["vehicle"] for _, m in clips.values()]
-    return np.array(X), np.array(y), np.array(vehicle)
+def vary(w, bg):
+    """Make each example a bit different every time: speed, timing, strength, noise."""
+    n, size, _ = w.shape
+    stretch = 1 + (torch.rand(n, 1) - 0.5) * 0.5
+    shift = (torch.rand(n, 1) - 0.5) * 12
+    x = ((torch.arange(size) - size / 2) * stretch + size / 2 + shift).clamp(0, size - 1.001)
+    i = x.long()
+    part, i = (x - i)[..., None], i[..., None].expand(-1, -1, 3)
+    w = w.gather(1, i) * (1 - part) + w.gather(1, i + 1) * part
+    strength = torch.exp(torch.randn(n, 1) * 0.2)
+    up = (w[:, :, 2] - 1) * strength + 1
+    w = torch.cat([w[:, :, :2] * strength[..., None], up[..., None]], 2)
+    w = w + torch.randn_like(w) * 0.15 * bg[:, None, None]
+    return w, bg * strength[:, 0] * torch.exp(torch.randn(n) * 0.15)
 
 
-def load_recording(path):
-    """Read a CSV from record.py. A key press marks a jolt in the 3 seconds before it."""
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    a = np.array([[float(r["ax"]), float(r["ay"]), float(r["az"])] for r in rows])
-    marks = [(i, r["label"]) for i, r in enumerate(rows) if r["label"]]
-    X, y = [], []
-    for i, label in marks:
-        start = max(0, i - 3 * RATE)
-        peak = start + int(np.abs(a[start:i + 1, 2] - 1).argmax())
-        around = a[max(0, peak - WIN // 2):peak + WIN // 2]
-        X.append(features(cut_window(around)))
-        y.append(CLASSES.index(label))
-    # Everything far from a key press is "smooth". Take the biggest jolt in each 4 s piece.
-    for start in range(0, len(a) - 4 * RATE + 1, 4 * RATE):
-        end = start + 4 * RATE
-        if all(i < start - RATE or i > end + 4 * RATE for i, _ in marks):
-            X.append(features(cut_window(a[start:end])))
-            y.append(0)
-    return np.array(X).reshape(-1, 20), np.array(y, dtype=int)
+def fairness_weights(y, src):
+    """Each class counts the same, and inside a class each source counts the same."""
+    w = np.zeros(len(y))
+    for c in np.unique(y):
+        here = np.unique(src[y == c])
+        for s in here:
+            m = (y == c) & (src == s)
+            w[m] = 1 / m.sum() / len(here)
+    return torch.tensor(w / w.mean(), dtype=torch.float32)
 
 
-def new_model():
-    return make_pipeline(StandardScaler(),
-                         LogisticRegression(C=0.3, class_weight="balanced", max_iter=2000))
+def train_net(w, bg, y, src, seed):
+    torch.manual_seed(seed)
+    weight = fairness_weights(y, src)
+    w, bg, y = torch.tensor(w), torch.tensor(bg), torch.tensor(y)
+    net = Net()
+    opt = torch.optim.AdamW(net.parameters(), LEARN_RATE, weight_decay=0.05)
+    steps = EPOCHS * -(-len(y) // BATCH)
+    plan = torch.optim.lr_scheduler.OneCycleLR(opt, LEARN_RATE, total_steps=steps)
+    for _ in range(EPOCHS):
+        for pick in torch.randperm(len(y)).split(BATCH):
+            if len(pick) < 8:
+                pick = torch.randint(0, len(y), (BATCH,))
+            out = net(model_input(*vary(w[pick], bg[pick])))
+            loss = nn.functional.cross_entropy(out, y[pick], reduction="none", label_smoothing=0.05)
+            opt.zero_grad()
+            (loss * weight[pick]).mean().backward()
+            opt.step()
+            plan.step()
+    return net.eval()
+
+
+def train(w, bg, y, src):
+    return [train_net(w, bg, y, src, seed) for seed in range(NETS)]
+
+
+def predict(nets, w, bg):
+    with torch.no_grad():
+        x = model_input(torch.tensor(w), torch.tensor(bg))
+        return sum(n(x).softmax(1) for n in nets).argmax(1).numpy()
 
 
 def report(title, y, p):
-    print(f"\n{title}  ({len(y)} jolts, {(y == p).mean():.0%} right)")
-    print("  really \\ model said " + "".join(f"{c:>9}" for c in CLASSES))
-    for i, c in enumerate(CLASSES):
-        print(f"  {c:<21}" + "".join(f"{((y == i) & (p == j)).sum():>9}" for j in range(3)))
+    print(f"\n{title}  ({len(y)} jolts)")
+    print("  really \\ model said " + "".join(f"{c:>9}" for c in data.CLASSES) + "    right")
+    for i, c in enumerate(data.CLASSES):
+        if (y == i).any():
+            row = [((y == i) & (p == j)).sum() for j in range(3)]
+            print(f"  {c:<21}" + "".join(f"{n:>9}" for n in row) + f"{row[i] / sum(row):>9.0%}")
 
 
-def leave_one_out(X, y, group, extra=None):
-    """Hide one vehicle (or ride), train on the rest, test on the hidden one. Repeat."""
-    p = np.zeros(len(y), dtype=int)
-    for g in np.unique(group):
-        train = group != g
-        Xt, yt = X[train], y[train]
-        if extra is not None:
-            Xt, yt = np.vstack([Xt, extra[0]]), np.r_[yt, extra[1]]
-        p[~train] = new_model().fit(Xt, yt).predict(X[~train])
-    return p
-
-
-def export(model, path):
-    scale, lr = model[0], model[1]
-    # Fold the scaling into the weights so the ESP32 only multiplies and adds.
-    w = lr.coef_ / scale.scale_
-    b = lr.intercept_ - (w * scale.mean_).sum(axis=1)
-    arr = lambda v: ", ".join(f"{x:.7g}f" for x in v)
-    weights = ",\n  ".join("{" + arr(r) + "}" for r in w)
-    template = (HERE / "pothole_model.h.template").read_text()
-    path.write_text(template.replace("@WEIGHTS@", weights).replace("@BIAS@", arr(b)))
+def export(nets, path):
+    """Write the weights as C arrays. Batch-norm is folded into the convolutions."""
+    parts = []
+    for net in nets:
+        nums = []
+        for conv, norm in zip(net.conv, net.norm):
+            k = norm.weight / torch.sqrt(norm.running_var + norm.eps)
+            nums += [conv.weight * k[:, None, None], (conv.bias - norm.running_mean) * k + norm.bias]
+        nums += [net.out.weight, net.out.bias]
+        flat = torch.cat([n.detach().flatten() for n in nums]).tolist()
+        lines = [",".join(f"{v:.4g}" for v in flat[i:i + 16]) for i in range(0, len(flat), 16)]
+        parts.append("{" + ",\n".join(lines) + "}")
+    text = (HERE / "pothole_model.h.template").read_text()
+    text = text.replace("@NETS@", str(len(nets))).replace("@COUNT@", str(len(flat)))
+    path.write_text(text.replace("@WEIGHTS@", ",\n".join(parts)))
     print(f"\nWrote {path}")
 
 
-def main(paths):
-    X, y, vehicle = load_public()
-    report("PUBLIC DATA, tested on vehicles the model never saw", y, leave_one_out(X, y, vehicle))
-    if paths:
-        rides = [load_recording(p) for p in paths]
-        Xo, yo = np.vstack([r[0] for r in rides]), np.concatenate([r[1] for r in rides])
-        ride = np.concatenate([[i] * len(r[1]) for i, r in enumerate(rides)])
-        report("YOUR RIDES, model trained on public data only", yo, new_model().fit(X, y).predict(Xo))
-        if len(paths) >= 2:
-            report("YOUR RIDES, public data + your other rides", yo, leave_one_out(Xo, yo, ride, (X, y)))
+def main(rides):
+    ex = data.Examples()
+    data.add_svmz(ex)
+    data.add_vermont(ex)
+    data.add_india(ex)
+    w, bg, y, src, group = ex.arrays()
+
+    exam = np.isin(group, list(EXAM))
+    print("Training for the exam ...")
+    nets = train(w[~exam], bg[~exam], y[~exam], src[~exam])
+    p = predict(nets, w[exam], bg[exam])
+    for s in np.unique(src):
+        m = src[exam] == s
+        report(f"EXAM, vehicles and drives never trained on: {s}", y[exam][m], p[m])
+
+    if rides:
+        own = data.Examples()
+        for r in rides:
+            data.add_own_ride(own, r)
+        ow, obg, oy, osrc, ogroup = own.arrays()
+        report("YOUR RIDES, model trained on public data only", oy, predict(train(w, bg, y, src), ow, obg))
+        if len(rides) >= 2:
+            p = np.zeros(len(oy), dtype=int)
+            for g in np.unique(ogroup):    # hide one ride, learn from the others, test on it
+                m = ogroup == g
+                nets = train(np.r_[w, ow[~m]], np.r_[bg, obg[~m]], np.r_[y, oy[~m]], np.r_[src, osrc[~m]])
+                p[m] = predict(nets, ow[m], obg[m])
+            report("YOUR RIDES, public data + your OTHER rides (show the jury this one)", oy, p)
         else:
             print("\nRecord at least 2 rides to test on a ride the model never saw.")
-        X, y = np.vstack([X, Xo]), np.r_[y, yo]
-    export(new_model().fit(X, y), HERE / "pothole_model.h")
+        w, bg, y, src = np.r_[w, ow], np.r_[bg, obg], np.r_[y, oy], np.r_[src, osrc]
+
+    print("\nTraining the final model on everything ...")
+    export(train(w, bg, y, src), HERE / "pothole_model.h")
 
 
 if __name__ == "__main__":

@@ -1,80 +1,117 @@
 // Made by ml/train.py. Do not edit by hand: run train.py again.
-// Give it 64 samples (50 per second, in g, sensor flat so z is about 1) with the jolt in the middle.
+//
+//   RoadModel road;
+//   ... 50 times a second, sensor flat, values in g (z is about 1 when still):
+//   int what = road.push(ax, ay, az);     // ROAD_NOTHING almost always
+//   if (what == ROAD_POTHOLE) { ... road.peakG ... }
+//
+// Make it a global variable, not a local one: it uses about 19 KB of memory.
+// The answer comes 0.6 to 1.3 seconds after the jolt.
 #pragma once
 #include <math.h>
 
-enum RoadClass { ROAD_SMOOTH = 0, ROAD_POTHOLE = 1, ROAD_BREAKER = 2 };
+enum { ROAD_NOTHING = -1, ROAD_SMOOTH = 0, ROAD_POTHOLE = 1, ROAD_BREAKER = 2 };
 
-const int RS_WIN = 64;
-const int RS_FEATURES = 20;
-const float RS_WEIGHTS[3][RS_FEATURES] = {
-  @WEIGHTS@
+const int RM_NETS = @NETS@, RM_COUNT = @COUNT@, RM_WIN = 64, RM_HALF = 32;
+const int RM_LAYERS = 4;
+const int RM_CH[RM_LAYERS + 1] = {5, 16, 32, 32, 32};
+static const float RM_WEIGHTS[RM_NETS][RM_COUNT] = {
+@WEIGHTS@
 };
-const float RS_BIAS[3] = {@BIAS@};
 
-inline float rsStd(const float* v, int n) {
-  float mean = 0, sum = 0;
-  for (int i = 0; i < n; i++) mean += v[i] / n;
-  for (int i = 0; i < n; i++) sum += (v[i] - mean) * (v[i] - mean);
-  return sqrtf(sum / n);
-}
+class RoadModel {
+ public:
+  float peakG = 0;        // size of the last jolt
+  float usual = 0.01f;    // this vehicle's usual shaking
 
-// Same 20 numbers, same order, as features() in train.py
-inline void rsFeatures(const float* ax, const float* ay, const float* az, float* f) {
-  const int N = RS_WIN;
-  float z[RS_WIN], slow[RS_WIN], fast[RS_WIN], h[RS_WIN];
-  float mx = 0, my = 0;
-  for (int i = 0; i < N; i++) { z[i] = az[i] - 1; mx += ax[i] / N; my += ay[i] / N; }
+  int push(float ax, float ay, float az) {
+    int now = n % SIZE;
+    x[now] = ax; y[now] = ay; z[now] = az;
+    sum = sum * KEEP + fabsf(az - 1);
+    count = count * KEEP + 1;
+    avg[now] = sum / count;
+    // usual shaking half a second ago, so a jolt does not hide itself
+    bg[now] = fmaxf(n >= LAG ? avg[(n - LAG) % SIZE] : avg[0], 0.01f);
+    usual = bg[now];
+    long i = n++;
 
-  int iMax = 0, iMin = 0;
-  float absMax = 0, absSum = 0, stepMax = 0, stepSum = 0;
-  int over15 = 0, over30 = 0, crossings = 0;
-  for (int i = 0; i < N; i++) {
-    if (z[i] > z[iMax]) iMax = i;
-    if (z[i] < z[iMin]) iMin = i;
-    float a = fabsf(z[i]);
-    absSum += a;
-    if (a > absMax) absMax = a;
-    if (a > 0.15f) over15++;
-    if (a > 0.30f) over30++;
-    if (i > 0) {
-      float step = fabsf(z[i] - z[i - 1]);
-      stepSum += step;
-      if (step > stepMax) stepMax = step;
-      if (z[i] * z[i - 1] < 0) crossings++;
+    if (start < 0) {
+      if (i >= nextLook && fabsf(az - 1) > fmaxf(0.12f, 3.5f * bg[now])) start = i;
+      if (start < 0) return ROAD_NOTHING;
     }
+    if (i < start + RM_HALF - 1) return ROAD_NOTHING;
+    if (i == start + RM_HALF - 1) {             // find the top of the jolt
+      peak = start;
+      for (long k = start; k <= i; k++) if (fabsf(z[k % SIZE] - 1) > fabsf(z[peak % SIZE] - 1)) peak = k;
+    }
+    if (i < peak + RM_HALF - 1) return ROAD_NOTHING;
+    start = -1;
+    nextLook = peak + 50;                       // one pothole, not ten
+    peakG = fabsf(z[peak % SIZE] - 1);
+    return classify(peak - RM_HALF, bg[peak % SIZE]);
   }
 
-  float slowMax = -1e9f, slowMin = 1e9f, hMax = 0, hSum = 0;
-  for (int i = 0; i < N; i++) {
-    float s = 0;
-    for (int k = i - 2; k <= i + 2; k++) if (k >= 0 && k < N) s += z[k];
-    slow[i] = s / 5;
-    fast[i] = z[i] - slow[i];
-    if (slow[i] > slowMax) slowMax = slow[i];
-    if (slow[i] < slowMin) slowMin = slow[i];
-    h[i] = sqrtf((ax[i] - mx) * (ax[i] - mx) + (ay[i] - my) * (ay[i] - my));
-    hSum += h[i];
-    if (h[i] > hMax) hMax = h[i];
+ private:
+  static const int SIZE = 128, LAG = 25;
+  static constexpr float KEEP = 1 - 2.0f / 1001;
+  float x[SIZE], y[SIZE], z[SIZE], avg[SIZE], bg[SIZE];
+  float sum = 0, count = 0;
+  long n = 0, start = -1, peak = 0, nextLook = RM_HALF;
+  float in[32][RM_WIN], out[32][RM_WIN];
+
+  int classify(long first, float b) {
+    float mx = 0, my = 0, total[3] = {0, 0, 0};
+    for (int k = 0; k < RM_WIN; k++) { mx += x[(first + k) % SIZE] / RM_WIN; my += y[(first + k) % SIZE] / RM_WIN; }
+    for (int net = 0; net < RM_NETS; net++) {
+      for (int k = 0; k < RM_WIN; k++) {
+        int s = (first + k) % SIZE;
+        float up = z[s] - 1, dx = x[s] - mx, dy = y[s] - my, side = sqrtf(dx * dx + dy * dy + 1e-8f);
+        in[0][k] = up * 5; in[1][k] = side * 5; in[2][k] = up / b / 6; in[3][k] = side / b / 6;
+        in[4][k] = logf(b) * 0.5f + 1.5f;
+      }
+      runNet(RM_WEIGHTS[net], total);
+    }
+    int best = 0;
+    for (int c = 1; c < 3; c++) if (total[c] > total[best]) best = c;
+    return best;
   }
 
-  f[0] = z[iMax];  f[1] = z[iMin];  f[2] = absMax;  f[3] = rsStd(z, N);  f[4] = absSum / N;
-  f[5] = stepMax;  f[6] = stepSum / (N - 1);
-  f[7] = (float)over15 / N;  f[8] = (float)over30 / N;  f[9] = (float)crossings / (N - 1);
-  f[10] = (float)(iMax - iMin) / N;  f[11] = z[iMax] + z[iMin];
-  f[12] = slowMax;  f[13] = slowMin;  f[14] = rsStd(slow, N);  f[15] = rsStd(fast, N);
-  f[16] = hMax;  f[17] = hSum / N;  f[18] = rsStd(h, N);  f[19] = hMax / (absMax + 0.05f);
-}
-
-inline RoadClass classifyJolt(const float* ax, const float* ay, const float* az) {
-  float f[RS_FEATURES];
-  rsFeatures(ax, ay, az, f);
-  int best = 0;
-  float bestScore = -1e9f;
-  for (int c = 0; c < 3; c++) {
-    float score = RS_BIAS[c];
-    for (int i = 0; i < RS_FEATURES; i++) score += RS_WEIGHTS[c][i] * f[i];
-    if (score > bestScore) { bestScore = score; best = c; }
+  void runNet(const float* w, float* total) {
+    int len = RM_WIN;
+    for (int l = 0; l < RM_LAYERS; l++) {
+      int a = RM_CH[l], c = RM_CH[l + 1];
+      const float* bias = w + c * a * 3;
+      for (int o = 0; o < c; o++)
+        for (int k = 0; k < len; k += 2) {
+          float top = 0;                        // relu + keep the bigger of two neighbours
+          for (int t = k; t < k + 2; t++) {
+            float v = bias[o];
+            for (int i = 0; i < a; i++) {
+              const float* f = w + (o * a + i) * 3;
+              if (t > 0) v += f[0] * in[i][t - 1];
+              v += f[1] * in[i][t];
+              if (t < len - 1) v += f[2] * in[i][t + 1];
+            }
+            if (v > top) top = v;
+          }
+          out[o][k / 2] = top;
+        }
+      len /= 2;
+      for (int o = 0; o < c; o++) for (int k = 0; k < len; k++) in[o][k] = out[o][k];
+      w = bias + c;
+    }
+    const int C = RM_CH[RM_LAYERS];
+    float score[3], biggest = -1e9f, sumExp = 0;
+    for (int c = 0; c < 3; c++) {
+      score[c] = w[3 * 2 * C + c];
+      for (int o = 0; o < C; o++) {
+        float mean = 0, top = -1e9f;
+        for (int k = 0; k < len; k++) { mean += in[o][k] / len; if (in[o][k] > top) top = in[o][k]; }
+        score[c] += w[c * 2 * C + o] * mean + w[c * 2 * C + C + o] * top;
+      }
+      if (score[c] > biggest) biggest = score[c];
+    }
+    for (int c = 0; c < 3; c++) { score[c] = expf(score[c] - biggest); sumExp += score[c]; }
+    for (int c = 0; c < 3; c++) total[c] += score[c] / sumExp;
   }
-  return (RoadClass)best;
-}
+};
