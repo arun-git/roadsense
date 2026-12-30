@@ -85,7 +85,7 @@ import { fmtMin } from './geo.js';
     $('headline').textContent = headline;
     const k = [
       [kpis.potholes, 'confirmed potholes'],
-      [kpis.severe, 'severe (above 1.2 g)'],
+      [kpis.severe, 'severe (1.2 g or 8 cm)'],
       [kpis.sharedKm + ' km', 'of road shared by 2+ schools'],
       [plan.totals.busesSaved, 'buses freed by merging'],
       ['Rs ' + (plan.totals.rupeesPerYear / 100000).toFixed(1) + ' lakh', 'diesel saved a year'],
