@@ -6,6 +6,7 @@
 
 import { createMap } from './map.js';
 import { analyse, DEFAULTS } from './analysis.js';
+import { isConfirmed } from './aggregate.js';
 import { NODES, ROADS, PLACES } from './basemap.js';
 import { fmtMin } from './geo.js';
 
@@ -129,9 +130,9 @@ import { fmtMin } from './geo.js';
         `${Math.round(c.slow_share * 100)}% of readings under 10 km/h · average ${c.avg_speed_kmh} km/h · ${c.samples} readings`);
     });
     res.potholes.forEach((p) => {
-      const confirmed = p.hits >= 2;
+      const confirmed = isConfirmed(p);
       m.dot('potholes', p.lat, p.lng, { radius: p.severity === 'high' ? 7 : p.severity === 'medium' ? 6 : 5, fill: SEV[p.severity], color: '#fff', stroke: 1.5, fillOpacity: confirmed ? 0.95 : 0.35, z: 20 },
-        `${p.severity} pothole · hit ${p.hits} times by ${p.buses} bus${p.buses > 1 ? 'es' : ''} · peak ${p.max_g} g${confirmed ? '' : ' · not confirmed yet'}`);
+        `${p.severity} pothole · hit ${p.hits} times by ${p.buses} bus${p.buses > 1 ? 'es' : ''} · peak ${p.max_g} g${p.depth_mm ? ` · ${p.depth_mm / 10} cm deep` : ''}${p.photo ? ` · photo ${p.photo}` : ''}${confirmed ? '' : ' · not confirmed yet'}`);
     });
     d.schools.forEach((s) => {
       m.dot('schools', s.lat, s.lng, { radius: 8, fill: state.schoolColor[s.id], color: '#fff', stroke: 2.5, z: 30 },
@@ -259,11 +260,11 @@ import { fmtMin } from './geo.js';
   }
 
   function renderPotholes() {
-    const list = [...state.result.potholes].sort((a, b) => b.hits - a.hits || b.max_g - a.max_g);
-    const confirmed = list.filter((p) => p.hits >= 2).length;
-    $('tab-potholes').innerHTML = `<p class="muted">${confirmed} confirmed (hit 2+ times) of ${list.length} spots. Click a row to zoom.</p>
-      <table><thead><tr><th>Severity</th><th class="n">Hits</th><th class="n">Buses</th><th class="n">Peak g</th><th class="n">Last seen</th></tr></thead><tbody>
-      ${list.slice(0, 40).map((p, i) => `<tr class="click" data-i="${i}"><td><span class="sev" style="background:${SEV[p.severity]}"></span>${esc(p.severity)}</td><td class="n">${p.hits}</td><td class="n">${p.buses}</td><td class="n">${p.max_g}</td><td class="n">${esc(new Date(p.last_seen).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' }))}</td></tr>`).join('')}
+    const list = [...state.result.potholes].sort((a, b) => (b.sure_hits || 0) - (a.sure_hits || 0) || b.hits - a.hits || b.max_g - a.max_g);
+    const confirmed = list.filter(isConfirmed).length;
+    $('tab-potholes').innerHTML = `<p class="muted">${confirmed} confirmed (hit 2+ times, or jolt and laser agree) of ${list.length} spots. Click a row to zoom.</p>
+      <table><thead><tr><th>Severity</th><th class="n">Hits</th><th class="n">Buses</th><th class="n">Peak g</th><th class="n">Depth</th><th class="n">Last seen</th></tr></thead><tbody>
+      ${list.slice(0, 40).map((p, i) => `<tr class="click" data-i="${i}"><td><span class="sev" style="background:${SEV[p.severity]}"></span>${esc(p.severity)}</td><td class="n">${p.hits}</td><td class="n">${p.buses}</td><td class="n">${p.max_g}</td><td class="n">${p.depth_mm ? p.depth_mm / 10 + ' cm' : ''}</td><td class="n">${esc(new Date(p.last_seen).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' }))}</td></tr>`).join('')}
       </tbody></table>`;
     $('tab-potholes').onclick = (e) => {
       const r = e.target.closest('[data-i]'); if (!r) return;
@@ -284,7 +285,7 @@ import { fmtMin } from './geo.js';
     $('tab-live').innerHTML = `<p class="muted">${esc(intro)}</p>
       ${state.mode === 'static' ? '<div class="row"><button class="btn" id="testHit">Simulate a pothole hit</button></div>' : ''}
       <h3>Latest pothole reports</h3>
-      <ul class="feed">${ev.map((e) => `<li class="${fresh.has(eventId(e)) ? 'new' : ''}"><b>${esc(e.bus_id)}</b> · ${esc(e.peak_g)} g · ${esc(new Date(e.recorded_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }))}${e.is_simulated ? ' · simulated' : ''}</li>`).join('') || '<li class="muted">Nothing yet.</li>'}</ul>
+      <ul class="feed">${ev.map((e) => `<li class="${fresh.has(eventId(e)) ? 'new' : ''}"><b>${esc(e.bus_id)}</b> · ${e.kind === 'breaker' ? 'speed breaker · ' : ''}${esc(e.peak_g)} g${e.depth_mm ? ` · ${esc(e.depth_mm / 10)} cm deep` : ''}${e.photo ? ` · photo ${esc(e.photo)}` : ''} · ${esc(new Date(e.recorded_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }))}${e.is_simulated ? ' · simulated' : ''}</li>`).join('') || '<li class="muted">Nothing yet.</li>'}</ul>
       <h3>Buses sending data now</h3>
       <p>${(state.data.live_buses || []).map((b) => esc(b.bus_id) + ' (' + esc(b.speed_kmh) + ' km/h)').join(', ') || '<span class="muted">None in the last 10 minutes.</span>'}</p>
       <h3>Test the API from a laptop</h3>

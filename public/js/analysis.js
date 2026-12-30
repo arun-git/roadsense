@@ -9,6 +9,7 @@
 // Change the numbers in DEFAULTS to see how the plan changes.
 
 import { dist, densify, cellKey, cellCenter, toMin, fmtMin, distToSegment } from './geo.js';
+import { isConfirmed } from './aggregate.js';
 import { NODES, PLACES, roadOf } from './basemap.js';
 
 export const DEFAULTS = {
@@ -270,7 +271,7 @@ export function roadHealth(data, segmentM = 200) {
         seen.add(key);
         let potholes = 0;
         for (const s of spots) {
-          if (s.hits < 2) continue; // only confirmed potholes
+          if (!isConfirmed(s)) continue; // only confirmed potholes
           for (let k = 1; k < piece.length; k++) {
             if (distToSegment([s.lat, s.lng], piece[k - 1], piece[k]) < 25) { potholes++; break; }
           }
@@ -299,6 +300,7 @@ export function roadHealth(data, segmentM = 200) {
  * GPS is never perfect, so one pothole can show up as two spots a few metres apart.
  * Spots closer than 15 m are treated as the same pothole.
  */
+const LEVELS = ['low', 'medium', 'high'];
 export function mergeNearbySpots(spots, metres = 15) {
   const out = [];
   for (const s of [...spots].sort((a, b) => b.hits - a.hits)) {
@@ -306,7 +308,11 @@ export function mergeNearbySpots(spots, metres = 15) {
     if (!twin) { out.push({ ...s }); continue; }
     twin.hits += s.hits;
     twin.buses = Math.max(twin.buses, s.buses);
-    if (s.max_g > twin.max_g) { twin.max_g = s.max_g; twin.severity = s.severity; }
+    twin.max_g = Math.max(twin.max_g, s.max_g);
+    if (LEVELS.indexOf(s.severity) > LEVELS.indexOf(twin.severity)) twin.severity = s.severity;
+    twin.depth_mm = Math.max(twin.depth_mm || 0, s.depth_mm || 0) || null;
+    twin.sure_hits = (twin.sure_hits || 0) + (s.sure_hits || 0);
+    twin.photo = (s.last_seen > twin.last_seen && s.photo) || twin.photo || s.photo;
     if (s.last_seen > twin.last_seen) twin.last_seen = s.last_seen;
     twin.is_simulated = twin.is_simulated && s.is_simulated;
   }
@@ -319,7 +325,7 @@ export function analyse(input, opts = {}) {
   const stretches = findSharedStretches(data, opts);
   const plan = buildSharingPlan(data, stretches, opts);
   const health = roadHealth(data);
-  const confirmed = (data.pothole_spots || []).filter((s) => s.hits >= 2);
+  const confirmed = (data.pothole_spots || []).filter(isConfirmed);
   const top = stretches[0];
   const schoolName = Object.fromEntries(data.schools.map((s) => [s.id, s.name]));
   return {

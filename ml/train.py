@@ -142,7 +142,7 @@ def report(title, y, p):
             print(f"  {c:<21}" + "".join(f"{n:>9}" for n in row) + f"{row[i] / sum(row):>9.0%}")
 
 
-def export(nets, path):
+def export(nets, *paths):
     """Write the weights as C arrays. Batch-norm is folded into the convolutions."""
     parts = []
     for net in nets:
@@ -156,8 +156,9 @@ def export(nets, path):
         parts.append("{" + ",\n".join(lines) + "}")
     text = (HERE / "pothole_model.h.template").read_text()
     text = text.replace("@NETS@", str(len(nets))).replace("@BOOST@", str(POTHOLE_BOOST)).replace("@COUNT@", str(len(flat)))
-    path.write_text(text.replace("@WEIGHTS@", ",\n".join(parts)))
-    print(f"\nWrote {path}")
+    for p in paths:
+        p.write_text(text.replace("@WEIGHTS@", ",\n".join(parts)))
+        print(f"Wrote {p}")
 
 
 def public_data():
@@ -207,7 +208,8 @@ def main(rides):
         w, bg, y, src = np.r_[w, ow], np.r_[bg, obg], np.r_[y, oy], np.r_[src, osrc]
 
     print("\nTraining the final model on everything ...")
-    export(train(w, bg, y, src), HERE / "pothole_model.h")
+    export(train(w, bg, y, src), HERE / "pothole_model.h",
+           HERE.parent / "firmware" / "roadsense_esp32" / "pothole_model.h")   # the copy the ESP32 uses
 
 
 if __name__ == "__main__":

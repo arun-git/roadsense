@@ -31,7 +31,7 @@ The most useful set is [Pune](https://github.com/anvaysinkar/RoadSense): three I
 
 Aim for 3 or more rides with about 50 potholes and 50 breakers in total. Those numbers are a rule of thumb. The last table train.py prints is the one to show the jury: it tests on rides the model did not train on.
 
-`train.py` writes `pothole_model.h`. The top of that file shows how to use it: call `road.push(ax, ay, az)` 50 times a second. It is not connected to the main sketch yet; do that once the scores on your own rides are good. The main sketch must then use the recorder's sensor settings (50 readings a second, 21 Hz filter).
+`train.py` writes `pothole_model.h`. The top of that file shows how to use it: call `road.push(ax, ay, az)` 50 times a second. It also writes the copy that `firmware/roadsense_esp32/` uses. There the laser has to agree before a pothole counts as sure, because the model alone gives many false alarms. Judge it on your own rides.
 
 ## The datasets
 

@@ -2598,6 +2598,10 @@ class RoadModel {
  public:
   float peakG = 0;        // size of the last jolt
   float usual = 0.01f;    // this vehicle's usual shaking
+  int peakAgo = 0;        // how many readings ago the last jolt was at its hardest
+
+  // Forget everything, for example after a gap in the readings.
+  void reset() { n = 0; start = -1; sum = count = 0; nextLook = RM_HALF; }
 
   int push(float ax, float ay, float az) {
     int now = n % SIZE;
@@ -2623,6 +2627,7 @@ class RoadModel {
     start = -1;
     nextLook = peak + 50;                       // one pothole, not ten
     peakG = fabsf(z[peak % SIZE] - 1);
+    peakAgo = i - peak;
     return classify(peak - RM_HALF, bg[peak % SIZE]);
   }
 

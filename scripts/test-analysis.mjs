@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { analyse, mergeNearbySpots } from '../public/js/analysis.js';
+import { potholeSpots } from '../public/js/aggregate.js';
 import { dist, toMin, fmtMin } from '../public/js/geo.js';
 
 const demo = JSON.parse(readFileSync(new URL('../public/demo-data.json', import.meta.url)));
@@ -56,5 +57,16 @@ test('a bigger time window never finds fewer shared km', () => {
 });
 test('road health scores stay between 0 and 100', () => {
   for (const h of result.health) assert.ok(h.score >= 0 && h.score <= 100);
+});
+test('one spot keeps the deepest reading, and ignores speed breakers', () => {
+  const e = { bus_id: 'B', lat: 12.9, lng: 77.7, peak_g: 0.6 };
+  const [s, ...rest] = potholeSpots([{ ...e, recorded_at: '1', depth_mm: 82, sure: true, photo: 57 }, { ...e, recorded_at: '2' }, { ...e, recorded_at: '3', kind: 'breaker', peak_g: 2 }]);
+  assert.deepEqual([rest.length, s.hits, s.depth_mm, s.sure_hits, s.photo, s.severity], [0, 2, 82, 1, 57, 'high']);
+});
+test('files the Arduino sketches share are the same everywhere', () => {
+  const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
+  assert.equal(read('firmware/roadsense_esp32/log.h'), read('firmware/roadsense_camera/log.h'));
+  assert.equal(read('firmware/roadsense_esp32/imu.h'), read('firmware/roadsense_recorder/imu.h'));
+  assert.equal(read('firmware/roadsense_esp32/pothole_model.h'), read('ml/pothole_model.h'));
 });
 console.log(`\n${passed} tests passed. Headline: ${result.headline}`);
