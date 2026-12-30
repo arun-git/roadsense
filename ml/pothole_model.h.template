@@ -14,6 +14,7 @@ enum { ROAD_NOTHING = -1, ROAD_SMOOTH = 0, ROAD_POTHOLE = 1, ROAD_BREAKER = 2 };
 
 const int RM_NETS = @NETS@, RM_COUNT = @COUNT@, RM_WIN = 64, RM_HALF = 32;
 const int RM_LAYERS = 4;
+const float RM_POTHOLE_BOOST = @BOOST@;
 const int RM_CH[RM_LAYERS + 1] = {5, 16, 32, 32, 32};
 static const float RM_WEIGHTS[RM_NETS][RM_COUNT] = {
 @WEIGHTS@
@@ -71,6 +72,7 @@ class RoadModel {
       }
       runNet(RM_WEIGHTS[net], total);
     }
+    total[ROAD_POTHOLE] *= RM_POTHOLE_BOOST;    // a missed pothole is worse than a wrong alarm
     int best = 0;
     for (int c = 1; c < 3; c++) if (total[c] > total[best]) best = c;
     return best;

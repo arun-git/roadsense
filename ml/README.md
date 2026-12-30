@@ -2,27 +2,24 @@
 
 The ESP32 feels a jolt that is bigger than this vehicle's usual shaking. Five small neural networks look at 1.28 seconds around it and vote: **smooth**, **pothole** or **breaker**.
 
-## Where it stands (23 Dec 2026)
+## Where it stands (30 Dec 2026)
 
-We compared 289 versions (neural networks and five simpler methods), then gave the chosen one an exam on vehicles and drives that were locked away the whole time. Run `python ml/train.py` to repeat it.
+The model learned from **21 public datasets**, up from 3. Nine have labels we trust and teach it the answers. The other twelve are real drives without usable labels: the networks practise on them first by guessing hidden parts of each jolt (the "warm-up" in `train.py`).
 
-| Really was | Recorded in | Model was right |
+The fairest test is to hide a *whole dataset*, train on the rest, and see how it does there. That is what a new sensor on a new bus will be like. Average over 12 groups of recordings from 10 datasets, each hidden in turn (we also used most of them to choose our settings, so expect a bit less on a new road):
+
+| Really was | Old model (3 datasets) | New model |
 | --- | --- | --- |
-| Pothole | Mexico | 18 of 18 |
-| Pothole | Vermont, USA | 71 of 86 (83%) |
-| Speed breaker | Mexico | 17 of 38 (45%), most others were called potholes |
-| Metal road studs | Mexico | 22 of 26 (85%) |
-| Jolt on ordinary road | Vermont | 300 of 437 (69%) |
-| Jolt on ordinary road | India | 77 of 82 (94%) |
+| Pothole, called a pothole | 40% | **55%** |
+| Ordinary jolt, ignored | 57% | **69%** |
+| Speed breaker, called a breaker | **51%** | 45% |
+| Pothole or breaker, noticed as *something* | 82% | 81% |
 
-Averaged fairly over the classes, the model we chose scored 77% on this exam and our first model 44%. Guessing gives 33%. The best simple method (an SVM) also scored 77%; we kept the neural networks because they were clearly ahead before the exam.
+So it finds more potholes with fewer false alarms, but mixes up breakers and potholes a little more. We let the pothole vote count double, because a missed pothole is worse than a wrong alarm.
 
-One more check, on [drives from Austin, USA](https://github.com/warstad11/pothole) that were never used for training: 10 of 12 real potholes found, 11 of 141 other bumps wrongly called potholes.
+The most useful set is [Pune](https://github.com/anvaysinkar/RoadSense): three Indian cars with the same parts as ours (ESP32, MPU6050, NEO-6M). With Pune hidden, the new model called 32 of 33 potholes potholes (old: 13), but only 2 of 18 breakers breakers (old: 6), and gave a wrong alarm on 78% of ordinary jolts (old: 72%). The model you flash has trained on Pune too.
 
-**It still needs your own rides before it goes on the bus:**
-
-- When we hid a *whole dataset*, not just one vehicle, it did much worse. It found 26% to 53% of potholes, and called almost every jolt in the Indian drives a pothole or breaker. A new sensor on a new bus is exactly that situation.
-- On the Indian drives labelled "potholes" it reports about as few potholes as on the plain ones. Nobody marked where those potholes are, so we cannot tell how many it misses.
+**It still needs your own rides before it goes on the bus.** The false alarms above are the reason. Run `python ml/train.py` to repeat the training and the exam on locked-away vehicles.
 
 ## Make it better: record your own rides
 
@@ -36,10 +33,43 @@ Aim for 3 or more rides with about 50 potholes and 50 breakers in total. Those n
 
 `train.py` writes `pothole_model.h`. The top of that file shows how to use it: call `road.push(ax, ay, az)` 50 times a second. It is not connected to the main sketch yet; do that once the scores on your own rides are good. The main sketch must then use the recorder's sensor settings (50 readings a second, 21 Hz filter).
 
+## The datasets
+
+We opened about 60. These 21 are in the model. The list with exact versions is in `more_sources.py` (and `roadsense_data.py` for the first three).
+
+| Dataset | Where, vehicle | Used for | Licence |
+| --- | --- | --- | --- |
+| [SVMZ](https://github.com/ricardo-carlos/SVMZ) | Mexico, 5 vehicles, plus metal studs | potholes, breakers | none given |
+| [Vermont](https://github.com/scramer27/road_surface_classification) | USA, car | potholes, breakers | none given |
+| [Pothole-Project](https://github.com/VishalSingh25/Pothole-Project) | India | plain road | none given |
+| [Pune RoadSense](https://github.com/anvaysinkar/RoadSense) | India, 3 cars, our hardware | potholes, breakers | none given |
+| [Delhi](https://github.com/rayidali/Speed-Breaker-Prediction) | India, car | breakers | none given |
+| [Indonesia](https://github.com/s-budidarma/dataset-smarphone-sensor-for-road-surface-monitoring) | cars and motorcycles | potholes, breakers | none given |
+| [Two-wheeler](https://github.com/Harshit-Soni78/Two-Wheeler-Road-Surface-Classifier) | India, scooters | plain road, breakers | none given |
+| [TranSET](https://zenodo.org/records/3473175) | Louisiana, car | potholes, breakers | CC BY 4.0 |
+| [JRC Ispra](https://zenodo.org/records/4046765) | Italy, 12 vehicles | breakers | CC BY 4.0 |
+| [ScootSense](https://github.com/indra-2007/Real-World-Road-Roughness-Pothole-Mapping-IMU-Edge-Vision-Bengaluru-) | Bengaluru, scooter | warm-up | none given |
+| [RoadSens-4M](https://doi.org/10.6084/m9.figshare.30341143) | Bangladesh | warm-up | see its page |
+| [Massachusetts](https://zenodo.org/records/4386256) | USA, 2 phones, 7 hours | warm-up | CC0 |
+| [Hangzhou](https://github.com/chch-chips/accel-svm-pipeline) | China | warm-up | none given |
+| [Two sensors](https://github.com/Vijayaragavan185/Road_Pothole_Detection_And_Reporting_System) | MPU on both sides | warm-up | none given |
+| [Egypt](https://github.com/haninnader/road-surface-quality-ml) | 4 phones | warm-up | none given |
+| [Driving Events](https://zenodo.org/records/6570972) | Brazil, VW Fox | warm-up | CC BY 4.0 |
+| [BYD Atto](https://www.kaggle.com/datasets/dinupadevinda/byd-atto-bmi160-imu-driving-events) | Sri Lanka, car | warm-up | CC BY |
+| [Eindhoven](https://github.com/thesuacar/road-checker) | Netherlands, bicycle | warm-up | none given |
+| [Driving-Profile](https://github.com/vaibhav9518/Driving-Profile) | one drive | warm-up | none given |
+| [Speed breaker phone](https://www.kaggle.com/datasets/rudhirmahalik/accelerometer-reading-for-speed-breaker) | phone | warm-up | MIT |
+| [pothole_MATLAB](https://github.com/aswathselvam/pothole_MATLAB) | one 4-minute drive | warm-up | none given |
+
+We download these and credit them, and do not copy them into this repo. "None given" means nobody said you may use it: fine to learn from, but ask the authors before using the model in a product.
+
+**Kept out of training because their licence forbids commercial use:** [PVS](https://www.kaggle.com/datasets/jefmenegazzo/pvs-passive-vehicular-sensors-datasets) (Brazil), [Uberlandia motorcycle](https://www.kaggle.com/datasets/lukimaxxx/dataset-artigo2a), [Luneburg bicycles](https://www.kaggle.com/datasets/nilshmeier/bike-underground-detection) and [Austin](https://github.com/warstad11/pothole). We only test on some of them.
+
+**Why the others failed:** copies of another set, computer-made data, photos only, ready-made statistics instead of raw readings, or fewer than about 20 readings a second (too slow to see a pothole).
+
 ## What we learned about public data
 
-- **Repeated clips.** The [Mexican dataset](https://github.com/ricardo-carlos/SVMZ) looks like 5,024 clips. Only 240 are different, and 239 of them are in both its training and its test files. Testing on those files is like an exam with the answers already seen. We keep one copy of each.
-- **Labels that do not match the shaking.** In [RoadSens-4M](https://doi.org/10.6084/m9.figshare.30341143) (Bangladesh), stretches marked pothole or bump for more than 6 seconds shake no more than the rest of the drive. We left it out.
-- **Bigger is not always better.** We looked at about 20 public sources and train on three: Mexico, [Vermont](https://github.com/scramer27/road_surface_classification) and [India](https://github.com/VishalSingh25/Pothole-Project).
-
-These three were recorded with phones and have no licence file. We download and credit them, and do not copy them into this repo. Ask the authors before using the model in a product.
+- **Repeated clips.** SVMZ looks like 5,024 clips. Only 240 are different, and 239 of them are in both its training and its test files. Testing on those files is like an exam with the answers already seen. We keep one copy of each.
+- **Labels that do not match the shaking.** In RoadSens-4M, stretches marked pothole or bump for more than 6 seconds shake no more than the rest of the drive. Using its labels made the model worse, so it is only in the warm-up.
+- **Codes without a key.** The Indonesian labels are just numbers. We worked out what they mean from the shaking and from our older model, so they are our best reading, not the authors' word.
+- **Bigger is not always better.** Adding Bengaluru scooter rides as "smooth road" made it worse, because those roads do have potholes.

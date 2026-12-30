@@ -1,6 +1,6 @@
 """Train the RoadSense jolt model: smooth road, pothole or speed breaker.
 
-    python ml/train.py                       public data only (a few minutes)
+    python ml/train.py                       public data only (about 10 minutes, and a 5 GB download the first time)
     python ml/train.py ml/recordings/*.csv   public data + your own rides (from record.py)
 
 Prints test scores on vehicles the model never saw, then writes ml/pothole_model.h.
@@ -12,15 +12,19 @@ import numpy as np
 import torch
 from torch import nn
 
+import more_sources
 import roadsense_data as data
 
 HERE = Path(__file__).parent
 NETS = 5                 # five small networks vote together
-# Best settings out of the 289 versions we compared in December 2026
-EPOCHS, BATCH, LEARN_RATE = 40, 128, 0.01
+WARMUP_STEPS, STEPS, BATCH = 600, 400, 128
 CHANNELS = [5, 16, 32, 32, 32]
-# Never used while we compared models: one vehicle, one stud recorder, two drives from each country
-EXAM = {"chevy_dr_martinez", "studs_ricardo", "vermont_3", "vermont_4", "india_3", "india_4"}
+# A missed pothole is worse than a wrong alarm, so the pothole vote counts double.
+# Chosen on datasets hidden from training, not on the exam.
+POTHOLE_BOOST = 2
+# Vehicles and drives locked away for the exam
+EXAM = {"chevy_dr_martinez", "studs_ricardo", "vermont_3", "vermont_4", "india_3", "india_4",
+        "pune_suv", "ispra_car11", "ispra_car12"}
 
 
 def model_input(w, bg):
@@ -39,9 +43,13 @@ class Net(nn.Module):
         self.norm = nn.ModuleList(nn.BatchNorm1d(c) for c in CHANNELS[1:])
         self.drop, self.out = nn.Dropout(0.1), nn.Linear(2 * CHANNELS[-1], 3)
 
-    def forward(self, x):
+    def look(self, x):
         for conv, norm in zip(self.conv, self.norm):
             x = nn.functional.max_pool1d(torch.relu(norm(conv(x))), 2)
+        return x
+
+    def forward(self, x):
+        x = self.look(x)
         return self.out(self.drop(torch.cat([x.mean(2), x.amax(2)], 1)))
 
 
@@ -72,24 +80,44 @@ def fairness_weights(y, src):
     return torch.tensor(w / w.mean(), dtype=torch.float32)
 
 
+def teach(parts, loss_of, chance, steps, rate, decay=0.01):
+    """Show `steps` random batches. `chance` says how often each example is picked."""
+    opt = torch.optim.AdamW(parts.parameters(), rate, weight_decay=decay)
+    plan = torch.optim.lr_scheduler.OneCycleLR(opt, rate, total_steps=steps)
+    for _ in range(steps):
+        loss = loss_of(torch.multinomial(chance, BATCH, replacement=True))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        plan.step()
+
+
+def warm_up(net, w, bg, src):
+    """No labels needed: hide half of each jolt and let the network guess the hidden half."""
+    draw = nn.Sequential(nn.ConvTranspose1d(CHANNELS[-1], 32, 4, 4), nn.ReLU(),
+                         nn.ConvTranspose1d(32, 16, 4, 4), nn.ReLU(), nn.Conv1d(16, 2, 3, padding=1))
+    names, which, count = np.unique(src, return_inverse=True, return_counts=True)
+    chance = torch.tensor(count[which] ** -0.7)            # big datasets count more, but not much more
+
+    def loss_of(pick):
+        x = model_input(*vary(w[pick], bg[pick]))
+        hidden = (torch.rand(BATCH, 1, 8) < 0.5).float().repeat_interleave(8, 2)
+        miss = (draw(net.look(x * (1 - hidden))) - x[:, 2:4]) ** 2
+        return (miss.clamp(max=9) * hidden).sum() / hidden.sum()
+
+    teach(nn.ModuleList([net, draw]), loss_of, chance, WARMUP_STEPS, 0.005)
+
+
 def train_net(w, bg, y, src, seed):
     torch.manual_seed(seed)
-    weight = fairness_weights(y, src)
+    known = y != data.UNSURE
+    chance = fairness_weights(y[known], src[known])
     w, bg, y = torch.tensor(w), torch.tensor(bg), torch.tensor(y)
     net = Net()
-    opt = torch.optim.AdamW(net.parameters(), LEARN_RATE, weight_decay=0.05)
-    steps = EPOCHS * -(-len(y) // BATCH)
-    plan = torch.optim.lr_scheduler.OneCycleLR(opt, LEARN_RATE, total_steps=steps)
-    for _ in range(EPOCHS):
-        for pick in torch.randperm(len(y)).split(BATCH):
-            if len(pick) < 8:
-                pick = torch.randint(0, len(y), (BATCH,))
-            out = net(model_input(*vary(w[pick], bg[pick])))
-            loss = nn.functional.cross_entropy(out, y[pick], reduction="none", label_smoothing=0.05)
-            opt.zero_grad()
-            (loss * weight[pick]).mean().backward()
-            opt.step()
-            plan.step()
+    warm_up(net, w, bg, src)
+    w, bg, y = w[known], bg[known], y[known]
+    teach(net, lambda pick: nn.functional.cross_entropy(net(model_input(*vary(w[pick], bg[pick]))), y[pick],
+                                                        label_smoothing=0.05), chance, STEPS, 0.01, 0.05)
     return net.eval()
 
 
@@ -100,7 +128,9 @@ def train(w, bg, y, src):
 def predict(nets, w, bg):
     with torch.no_grad():
         x = model_input(torch.tensor(w), torch.tensor(bg))
-        return sum(n(x).softmax(1) for n in nets).argmax(1).numpy()
+        votes = sum(n(x).softmax(1) for n in nets)
+        votes[:, data.POTHOLE] *= POTHOLE_BOOST
+        return votes.argmax(1).numpy()
 
 
 def report(title, y, p):
@@ -125,25 +155,39 @@ def export(nets, path):
         lines = [",".join(f"{v:.4g}" for v in flat[i:i + 16]) for i in range(0, len(flat), 16)]
         parts.append("{" + ",\n".join(lines) + "}")
     text = (HERE / "pothole_model.h.template").read_text()
-    text = text.replace("@NETS@", str(len(nets))).replace("@COUNT@", str(len(flat)))
+    text = text.replace("@NETS@", str(len(nets))).replace("@BOOST@", str(POTHOLE_BOOST)).replace("@COUNT@", str(len(flat)))
     path.write_text(text.replace("@WEIGHTS@", ",\n".join(parts)))
     print(f"\nWrote {path}")
 
 
+def public_data():
+    """Every public dataset as examples. Kept in ml/data/examples.npz, so only the first run is slow."""
+    saved = HERE / "data" / "examples.npz"
+    if not saved.exists():
+        ex = data.Examples()
+        data.add_svmz(ex)
+        data.add_vermont(ex)
+        data.add_india(ex)
+        missing = more_sources.add_all(ex)
+        if missing:
+            return ex.arrays()                 # try the missing ones again next time
+        np.savez_compressed(saved, *ex.arrays())
+    with np.load(saved) as f:
+        return [f[k] for k in f.files]
+
+
 def main(rides):
-    ex = data.Examples()
-    data.add_svmz(ex)
-    data.add_vermont(ex)
-    data.add_india(ex)
-    w, bg, y, src, group = ex.arrays()
+    w, bg, y, src, group = public_data()
+    print(f"{len(y)} jolts, {(y != data.UNSURE).sum()} of them with a label")
 
     exam = np.isin(group, list(EXAM))
     print("Training for the exam ...")
     nets = train(w[~exam], bg[~exam], y[~exam], src[~exam])
     p = predict(nets, w[exam], bg[exam])
-    for s in np.unique(src):
-        m = src[exam] == s
-        report(f"EXAM, vehicles and drives never trained on: {s}", y[exam][m], p[m])
+    for s in np.unique(src[exam]):
+        m = (src[exam] == s) & (y[exam] != data.UNSURE)
+        if m.any():
+            report(f"EXAM, vehicles and drives never trained on: {s}", y[exam][m], p[m])
 
     if rides:
         own = data.Examples()

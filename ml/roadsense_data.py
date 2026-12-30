@@ -5,7 +5,8 @@
    A rattly bus and a smooth car get different limits.
 3. The model sees the 64 readings (1.28 s) around the jolt, plus the usual shaking level.
 
-Jolts on a drive that nobody marked become "smooth" examples: the model learns to ignore them.
+On a drive with marked hazards, every other jolt becomes a "smooth" example: the model learns to ignore it.
+On a drive with no labels we can trust, jolts are UNSURE and only used for the warm-up in train.py.
 """
 import csv
 import json
@@ -19,7 +20,7 @@ import numpy as np
 import pandas as pd
 from scipy.signal import butter, lfilter, sosfiltfilt
 
-SMOOTH, POTHOLE, BREAKER = 0, 1, 2
+SMOOTH, POTHOLE, BREAKER, UNSURE = 0, 1, 2, -1
 CLASSES = ["smooth", "pothole", "breaker"]
 RATE, WIN, HALF = 50, 64, 32
 MIN_JOLT, TIMES_USUAL = 0.12, 3.5      # also in pothole_model.h.template
@@ -97,8 +98,8 @@ class Examples:
         self.src.append(src)
         self.group.append(group)
 
-    def add_drive(self, src, group, a, events, skip=(), use_unmarked=True):
-        """events: (from, to, label) in readings. Everything else that jolts is smooth road."""
+    def add_drive(self, src, group, a, events, skip=(), unmarked=SMOOTH):
+        """events: (from, to, label) in readings. Every other jolt gets the label `unmarked` (None: not used)."""
         bg = usual_shaking(a[:, 2])
         jolts, size = find_jolts(a[:, 2], bg), np.abs(a[:, 2] - 1)
         busy = list(skip)
@@ -109,10 +110,10 @@ class Examples:
             peak = max(inside, key=lambda j: size[j]) if inside else start + int(size[start:end].argmax())
             self.add(src, group, label, a[peak - HALF:peak + HALF], bg[peak])
             busy.append((start - 75, end + 75))
-        if use_unmarked:
+        if unmarked is not None:
             for j in jolts:
                 if not any(s <= j <= e for s, e in busy):
-                    self.add(src, group, SMOOTH, a[j - HALF:j + HALF], bg[j])
+                    self.add(src, group, unmarked, a[j - HALF:j + HALF], bg[j])
 
     def arrays(self):
         return (np.array(self.w), np.array(self.bg, dtype=np.float32), np.array(self.y),
@@ -143,7 +144,7 @@ def add_svmz(ex):
         d = json.loads(f.read_text(encoding="utf-8"))
         driver = "numbered" if f.name[0].isdigit() else f.name.split("_")[0]
         ex.add_drive("studs", "studs_" + driver, read(d),
-                     [(e["start"] - 10, e["end"] + 10, BREAKER) for e in d["anomalies"]], use_unmarked=False)
+                     [(e["start"] - 10, e["end"] + 10, BREAKER) for e in d["anomalies"]], unmarked=None)
 
 
 def add_vermont(ex):
