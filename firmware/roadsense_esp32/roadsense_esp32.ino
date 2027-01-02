@@ -209,6 +209,17 @@ void handleEvent(const RoadEvent& e) {
   save(line);
 }
 
+// Which motion sensor answered. They all work the same here.
+const char* sensorName() {
+  switch (imu.chip) {
+    case 0x68: return "MPU6050";
+    case 0x70: return "MPU6500";
+    case 0x71: return "MPU9250";
+    case 0x00: case 0xFF: return "none";
+    default: return "other";
+  }
+}
+
 // What is wrong, most important first. The light blinks this many times, then pauses.
 //   0 fine   1 waiting for GPS   2 motion sensor   3 hotspot or website   4 laser   5 box has come loose
 int problem() {
@@ -232,9 +243,9 @@ void light() {
 }
 
 void printStatus() {
-  Serial.printf("N,status,problem=%d,speed=%.1f,laser=%d,normal=%d,up=%.2f,level=%d,shaking=%.3f,sats=%lu,gps_wire=%s,clock=%d,"
+  Serial.printf("N,status,problem=%d,sensor=%s,speed=%.1f,laser=%d,normal=%d,up=%.2f,level=%d,shaking=%.3f,sats=%lu,gps_wire=%s,clock=%d,"
                 "potholes=%lu,breakers=%lu,no_place=%lu,online=%d,waiting=%u,store=%d,stored_kb=%lu,uploaded=%lu,http=%d,imu_fails=%lu,laser_fails=%lu,lost=%lu,late=%lu,free=%lu\n",
-                problem(), (float)brain.speed, (int)lastMm, brain.normalMm(), brain.upNow, brain.level, brain.usualShaking(),
+                problem(), sensorName(), (float)brain.speed, (int)lastMm, brain.normalMm(), brain.upNow, brain.level, brain.usualShaking(),
                 (unsigned long)gps.satellites.value(), !lastGpsByte || millis() - lastGpsByte > 3000 ? "silent" : "ok", clockOffset != 0,
                 (unsigned long)potholes, (unsigned long)breakers, (unsigned long)noPlace, (int)online, (unsigned)uxQueueMessagesWaiting(lineQueue),
                 (int)storeOk, (unsigned long)(storedBytes / 1024), (unsigned long)uploaded, (int)lastHttp,

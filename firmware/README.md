@@ -32,7 +32,7 @@ There is no camera and no memory card. Take photos with a phone and add them on 
 
 | Part | Pin | Goes to |
 |---|---|---|
-| Motion sensor (GY-521) | VCC, GND, SDA, SCL | 3V3, GND, GPIO21, GPIO22 |
+| Motion sensor (MPU6500; an MPU6050 works too) | VCC, GND, SDA, SCL | 3V3, GND, GPIO21, GPIO22 |
 | Laser (VL53L1X) | VIN, GND, SDA, SCL | 3V3, GND, GPIO21, GPIO22 (same two wires) |
 | GPS (NEO-6M) | VCC, GND, **TX, RX** | 5V, GND, **GPIO16, GPIO17** |
 | Green light | long leg through 220 Ω, short leg | GPIO26, GND |
@@ -63,7 +63,7 @@ Open the Serial Monitor at 115200. A `status` line comes every 10 seconds (or ty
 | Step | Connect | Good when |
 |---|---|---|
 | 1 | main board and light | light blinks 2 times, pause, 2 times |
-| 2 | motion sensor | `level=1` after 2 s, `up=` close to 1.00, light now blinks 4 times |
+| 2 | motion sensor | `sensor=MPU6500`, `level=1` after 2 s, `up=` close to 1.00, light now blinks 4 times |
 | 3 | laser, 40 cm above the floor | `laser=` close to 400, `normal=` the same a few seconds later, light blinks once |
 | 4 | GPS, **outside**, up to 5 minutes the first time | `sats=` 4 or more, `clock=1` |
 | 5 | hotspot on, website running on the laptop | `N,wifi connected`, then `online=1` and `http=200` once it has a place, light steady |
