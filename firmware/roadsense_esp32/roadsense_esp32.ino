@@ -8,7 +8,7 @@
   Settings and pins: config.h     Wi-Fi password: secrets.h (copy secrets.example.h)
   Wiring, first test and what each blink means: ../README.md
 
-  Libraries (Library Manager): "VL53L1X" by Pololu, "TinyGPSPlus" by Mikal Hart
+  Libraries (Library Manager): "VL53L0X" by Pololu, "TinyGPSPlus" by Mikal Hart
   Board package "esp32" by Espressif, 3.3 or newer. Board: "DOIT ESP32 DEVKIT V1"
 
   Four jobs run side by side, so that a slow one never makes us miss a pothole:
@@ -19,7 +19,7 @@
 */
 #include <LittleFS.h>
 #include <TinyGPSPlus.h>
-#include <VL53L1X.h>
+#include <VL53L0X.h>
 #include <Wire.h>
 #ifndef NO_WIFI
 #include <HTTPClient.h>
@@ -62,17 +62,29 @@ void setClock(int64_t offset) {
 
 // ==================== job 1: sensors ====================
 Imu imu;
-VL53L1X laser;
+VL53L0X laser;
+
+// Fetches a distance if a new one is ready, without waiting for it. mm = -1: the laser says the reading is no good.
+// (The library's own read function waits for the next reading, which would hold up the motion sensor.)
+bool readLaser(int& mm) {
+  uint8_t ready = laser.readReg(VL53L0X::RESULT_INTERRUPT_STATUS);
+  if (laser.last_status != 0 || (ready & 0x07) == 0) return false;
+  uint8_t status = (laser.readReg(VL53L0X::RESULT_RANGE_STATUS) & 0x78) >> 3;    // 11 = good
+  bool ok = laser.last_status == 0;
+  int got = laser.readReg16Bit(VL53L0X::RESULT_RANGE_STATUS + 10);
+  ok = ok && laser.last_status == 0;
+  laser.writeReg(VL53L0X::SYSTEM_INTERRUPT_CLEAR, 0x01);
+  if (!ok || laser.last_status != 0) return false;
+  mm = status == 11 && got > 20 && got < 2000 ? got : -1;
+  return true;
+}
 
 bool startLaser() {
   laser.setBus(&Wire);
   laser.setTimeout(60);
   if (!laser.init()) return false;
-  laser.setDistanceMode(VL53L1X::Short);           // up to 1.3 m, and copes best with sunlight
-  if (SMALL_CART) laser.setROISize(4, 4);          // look at the smallest patch of road it can
-  else laser.setROISize(8, 8);
-  if (!laser.setMeasurementTimingBudget(20000)) return false;
-  laser.startContinuous(20);
+  if (!laser.setMeasurementTimingBudget(33000)) return false;    // 33 ms each, about 30 readings a second
+  laser.startContinuous();
   return true;
 }
 
@@ -98,11 +110,10 @@ void sensorJob(void*) {
 
     // ----- laser: carry on without it if it fails, and keep trying to get it back -----
     if (laserOk) {
-      if (laser.dataReady() && laser.last_status == 0) {
-        laser.read(false);
+      int mm;
+      if (readLaser(mm)) {
         lastLaserData = now;
-        if (laser.last_status == 0 && laser.ranging_data.range_status == VL53L1X::RangeValid && laser.ranging_data.range_mm > 20)
-          s.mm = laser.ranging_data.range_mm;      // sunlight, puddles and dirt give an invalid reading: skipped
+        if (mm > 0) s.mm = mm;                     // sunlight, puddles and dirt give an invalid reading: skipped
       } else if (now - lastLaserData > 500) {
         laserOk = false;
         laserFails = laserFails + 1;

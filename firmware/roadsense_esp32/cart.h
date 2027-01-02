@@ -6,7 +6,8 @@
 // The cart itself also tips when its wheels go over something. When the front wheels climb a 2 cm bump, the
 // middle of the box rises 1 cm, and for a moment that looks like a 1 cm hole. So we wait until the whole
 // cart has passed and then take the biggest change. Something longer than the distance between the wheels
-// gives two equal changes, and then the first one tells: front wheels up = bump, front wheels down = hole.
+// gives two equal changes. Then the order tells: the tipping comes at the start and the end, the real thing
+// in the middle.
 // The motion sensor makes it "sure": a jolt was felt too.
 #pragma once
 #include "brain.h"
@@ -63,26 +64,37 @@ class CartBrain {
   bool open = false, lifted = false;
   uint32_t began = 0, lastOdd = 0, dipMs = 0, riseMs = 0;
   int dip = 0, rise = 0, before = 0;
-  int first = 0;                                    // 1 = it began with "further away", -1 = with "closer"
+  struct Seen { uint32_t ms; int drop; };
+  static const int SEEN = 320;
+  Seen seen[SEEN];                                  // everything since it began
+  int seenN = 0;
 
   void forget() { flatN = 0; base = -1; open = false; before = 0; }
 
-  void laser(int mm, uint32_t ms) {
-    if (lastMs && ms - lastMs > 3000) forget();
+  int recent[3];                                    // the middle of the last three: a single wild reading never gets through
+  uint32_t recentN = 0;
+
+  void laser(int newest, uint32_t ms) {
+    if (lastMs && ms - lastMs > 3000) { forget(); recentN = 0; }
     lastMs = ms;
+    recent[recentN++ % 3] = newest;
+    if (recentN < 3) return;
+    int a = recent[0], b = recent[1], c = recent[2];
+    int mm = a > b ? (b > c ? b : a > c ? c : a) : (a > c ? a : b > c ? c : b);
     if (base < 0) { learn(mm); return; }
     int drop = mm - base;
-    bool odd = abs(drop) >= dipMm;
+    int weak = abs(before) < abs(drop) ? abs(before) : abs(drop);
+    bool odd = 10 * weak >= 7 * dipMm && (before > 0) == (drop > 0);   // a bit under the limit, to see all of the cart's tipping
     if (odd) {
-      if (!open) { open = true; lifted = false; began = ms; dip = rise = first = before = 0; }
+      if (!open) { open = true; lifted = false; began = ms; dip = rise = before = seenN = 0; }
       lastOdd = ms;
       if (abs(drop) > LIFTED_MM && abs(before) > LIFTED_MM) lifted = true;
       int d = drop < before ? drop : before, u = drop > before ? -drop : -before;   // two readings in a row have to agree
       if (d > dip) { dip = d; dipMs = ms; }
       if (u > rise) { rise = u; riseMs = ms; }
-      if (!first && (dip >= dipMm || rise >= dipMm)) first = dip >= dipMm ? 1 : -1;
       if (ms - began > TOO_LONG_MS) { forget(); return; }      // other floor, or parked on the bump: learn again
     } else if (!open) learn(mm);
+    if (open && seenN < SEEN) seen[seenN++] = {ms, drop};
     before = drop;
   }
 
@@ -101,12 +113,28 @@ class CartBrain {
     base = v[FLAT / 2];
   }
 
+  // Are the "further away" readings closer to the middle than the "closer" ones?
+  bool holeInMiddle() const {
+    float middle = (lastOdd - began) / 2.0f, far[2] = {0, 0}, sum[2] = {0, 0};
+    for (int i = 0; i < seenN; i++) {
+      if (10 * abs(seen[i].drop) < 7 * dipMm || (int32_t)(seen[i].ms - lastOdd) > 0) continue;
+      int k = seen[i].drop > 0;
+      float w = abs(seen[i].drop);
+      far[k] += w * fabsf((float)(seen[i].ms - began) - middle);
+      sum[k] += w;
+    }
+    return sum[1] > 0 && (sum[0] == 0 || far[1] / sum[1] < far[0] / sum[0]);
+  }
+
   void finish() {
     open = false;
     if (lifted || (dip < dipMm && rise < dipMm)) return;       // picked up, or a single odd reading
-    bool equal = dip >= dipMm && rise >= dipMm && 10 * abs(dip - rise) < 3 * (dip > rise ? dip : rise);
-    bool hole = equal ? first < 0 : dip >= rise;
-    if (equal) dip = rise = dip + rise;             // each showed only half of it
+    int big = dip > rise ? dip : rise, small = dip > rise ? rise : dip;
+    bool hole = dip >= rise;
+    if (small >= 0.62f * big) {                     // about equal
+      hole = holeInMiddle();
+      dip = big + big * fmaxf(0, small - 0.7f * big) / (0.3f * big);   // each showed only a part of it, down to half
+    }
     RoadEvent e = {};
     e.kind = hole ? POTHOLE : BREAKER;
     e.joltMs = e.holeMs = hole ? dipMs : riseMs;

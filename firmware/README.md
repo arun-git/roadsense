@@ -15,11 +15,11 @@ The code compiles with the real ESP32 compiler and was tried in an ESP32 emulato
 
 | What | Size |
 |---|---|
-| Smallest hole or bump that counts | 1 cm (`CART_MIN_MM`). Build 1.5 to 2 cm to be safe |
+| Smallest hole or bump that counts | Build 2 cm. 1.5 cm is usually found. At 1 cm (`CART_MIN_MM`, the limit) it is missed about half the time or more |
 | Pothole | about 2 cm deep, 8 to 12 cm long, wide enough to lie under the wheels and the laser |
 | Speed bump | about 2 cm high, 5 to 8 cm long, over the whole width |
 | Flat track | 50 cm before the pothole, 60 cm between pothole and bump, 50 cm at the end |
-| Laser to track | 6 to 10 cm. Under 4 cm the laser cannot measure, and a bump brings it closer |
+| Laser to track | 6 to 8 cm is best, up to 10 cm works. Under 4 cm the laser is not reliable, and a bump brings it closer |
 | Speed | 1 metre in 3 to 5 seconds. At most 1 metre in 2 seconds |
 
 Put the cart on flat track and keep it still for 3 seconds after switching on, until `normal` in the status shows a distance. If it is pushed back over the pothole, that counts as a second hit. On the website all hits are at one place, because there is no GPS indoors.
@@ -50,7 +50,7 @@ There is no camera and no memory card. Take photos with a phone and add them on 
 | Part | Pin | Goes to |
 |---|---|---|
 | Motion sensor (MPU6500; an MPU6050 works too) | VCC, GND, SDA, SCL | 3V3, GND, GPIO21, GPIO22 |
-| Laser (VL53L1X) | VIN, GND, SDA, SCL | 3V3, GND, GPIO21, GPIO22 (same two wires) |
+| Laser (VL53L0X) | VIN, GND, SDA, SCL | 3V3, GND, GPIO21, GPIO22 (same two wires) |
 | GPS (NEO-6M) | VCC, GND, **TX, RX** | 5V, GND, **GPIO16, GPIO17** |
 | Green light | long leg through 220 Ω, short leg | GPIO26, GND |
 | Battery holder (2 x 18650, in series) | +, - | LM2596 IN+, IN- |
@@ -63,7 +63,7 @@ GPIO5, 18, 19, 23 and 27 stay empty. There is no fuse, so let a mentor check the
 ## Setting up the Arduino IDE
 
 1. Boards Manager: install **esp32 by Espressif**, version 3.3.13 (tested). 4.0.0 compiles too, with little space left.
-2. Library Manager: **VL53L1X by Pololu** and **TinyGPSPlus by Mikal Hart**.
+2. Library Manager: **VL53L0X by Pololu** and **TinyGPSPlus by Mikal Hart**.
 3. In `roadsense_esp32/`, open `secrets.h` (if it is not there, copy `secrets.example.h` and call the copy `secrets.h`). Fill in the hotspot name and password. It never goes to GitHub.
 4. Set `SERVER_URL` to `http://` + your laptop's number + `:3000/api/ingest`. On a Mac, join the laptop to the same hotspot and type `ipconfig getifaddr en0` in Terminal to see the number. It can change, so check it again on the day.
 5. On a real vehicle only: in `config.h`, set `LASER_BEHIND_WHEEL_M` to the distance you measured.
