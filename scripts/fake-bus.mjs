@@ -29,7 +29,7 @@ async function tick() {
   const res = await fetch(base + '/api/ingest', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Device-Key': key },
-    body: JSON.stringify({ bus_id: busId, readings, potholes }),
+    body: JSON.stringify({ bus_id: busId, simulated: true, readings, potholes }),
   });
   console.log(`${i}/${points.length}  sent ${readings.length} readings, ${potholes.length} potholes -> ${res.status} ${await res.text()}`);
   if (i < points.length) setTimeout(tick, 2000);

@@ -11,11 +11,21 @@
 
   Small red light on the back: steady = ready. 2 blinks = camera, 3 blinks = memory card,
   4 blinks = main board silent for 15 s. It goes dark for a moment on every photo.
+
+  Photos on the website: put a copy of the main board's secrets.h in this folder. The photos then go to
+  the website over Wi-Fi, and move from /photos to /sent on the card. Without secrets.h it uses no Wi-Fi.
 */
 #include <SD_MMC.h>
 #include <esp_camera.h>
 #include <esp_task_wdt.h>
 #include "log.h"
+#if __has_include("secrets.h")
+#include <HTTPClient.h>
+#include <NetworkClientSecure.h>
+#include <WiFi.h>
+#include "secrets.h"
+#define WITH_WIFI
+#endif
 
 const int PIN_FROM_MAIN = 13;
 const int PIN_LIGHT = 33;                          // on the board itself. LOW = on
@@ -85,9 +95,11 @@ bool startCamera() {
 }
 
 // ---------- memory card ----------
-bool cardOk = false;
+volatile bool cardOk = false;
+SemaphoreHandle_t cardLock;                        // filming and uploading take turns on the card
 
 bool startCard() {
+  xSemaphoreTake(cardLock, portMAX_DELAY);
   Serial1.end();                                   // GPIO13 must be quiet and high while the card wakes up
   pinMode(PIN_FROM_MAIN, INPUT_PULLUP);
   SD_MMC.end();
@@ -99,10 +111,11 @@ bool startCard() {
   pinMode(PIN_FROM_MAIN, INPUT_PULLUP);            // a missing wire must not look like messages
   Serial1.begin(9600, SERIAL_8N1, PIN_FROM_MAIN, -1);
   if (ok) SD_MMC.mkdir("/photos");
+  xSemaphoreGive(cardLock);
   return ok;
 }
 
-bool savePhoto(unsigned number, const Frame& f) {
+bool writePhoto(unsigned number, const Frame& f) {
   char path[40];
   snprintf(path, sizeof(path), "/photos/%u.jpg", number);
   for (int i = 2; SD_MMC.exists(path) && i < 100; i++)             // never write over an older photo
@@ -115,6 +128,100 @@ bool savePhoto(unsigned number, const Frame& f) {
   Serial.printf("saved %s, %u bytes\n", path, (unsigned)f.length);
   return true;
 }
+
+bool savePhoto(unsigned number, const Frame& f) {
+  xSemaphoreTake(cardLock, portMAX_DELAY);
+  bool ok = writePhoto(number, f);
+  xSemaphoreGive(cardLock);
+  return ok;
+}
+
+// ---------- photos to the website, on the other processor core ----------
+#ifdef WITH_WIFI
+NetworkClientSecure secure;
+NetworkClient plain;                               // for a laptop at http://192.168...
+
+// Takes one photo from the card. Returns its size, 0 = nothing to send.
+size_t nextPhoto(String& name, uint8_t*& jpeg) {
+  size_t size = 0;
+  xSemaphoreTake(cardLock, portMAX_DELAY);
+  File folder = SD_MMC.open("/photos");
+  File f;
+  while (folder && (f = folder.openNextFile())) {
+    name = f.name();
+    size = f.size();
+    if (!f.isDirectory() && atoi(name.c_str()) > 0 && size > 100 && size < 1000000) break;   // not "._57.jpg" from a Mac
+    f.close();
+    size = 0;
+  }
+  if (size) {
+    jpeg = (uint8_t*)(psramFound() ? ps_malloc(size) : malloc(size));
+    if (!jpeg || f.read(jpeg, size) != size) { free(jpeg); jpeg = nullptr; size = 0; }
+  }
+  f.close();
+  folder.close();
+  xSemaphoreGive(cardLock);
+  return size;
+}
+
+// The photo stays on the card, in /sent or /refused, so nothing is ever lost.
+void movePhoto(const String& name, const char* folder) {
+  xSemaphoreTake(cardLock, portMAX_DELAY);
+  SD_MMC.mkdir(folder);
+  String to = String(folder) + "/" + name;
+  for (int i = 2; SD_MMC.exists(to) && i < 100; i++) to = String(folder) + "/" + atoi(name.c_str()) + "_" + i + ".jpg";
+  SD_MMC.rename("/photos/" + name, to);
+  xSemaphoreGive(cardLock);
+}
+
+int sendPhoto(const String& name, uint8_t* jpeg, size_t size) {
+  String url = SERVER_URL;
+  url.replace("/api/ingest", "/api/photo");
+  url += String("?key=") + BUS_ID + "/" + atoi(name.c_str());
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(15000);
+  if (!(url.startsWith("https") ? http.begin(secure, url) : http.begin(plain, url))) return -1;
+  http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("X-Device-Key", DEVICE_KEY);
+  int code = http.POST(jpeg, size);
+  Serial.printf("photo %s to the website: %d %s\n", name.c_str(), code, code == 200 ? "ok" : code > 0 ? http.getString().substring(0, 200).c_str() : "no connection");
+  http.end();
+  return code;
+}
+
+void uploadJob(void*) {
+  secure.useBuiltinCACertBundle();                 // checks that the website is really ours
+  secure.setHandshakeTimeout(12);
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  int network = 0;
+  uint32_t wait = 5000;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      const char* name = network ? WIFI_2_NAME : WIFI_1_NAME;
+      if (strlen(name)) {
+        WiFi.disconnect();
+        WiFi.begin(name, network ? WIFI_2_PASSWORD : WIFI_1_PASSWORD);
+        for (int i = 0; i < 24 && WiFi.status() != WL_CONNECTED; i++) delay(500);
+      }
+      if (WiFi.status() != WL_CONNECTED) { network = !network; delay(10000); continue; }
+      Serial.println("wifi connected");
+    }
+    String name;
+    uint8_t* jpeg = nullptr;
+    size_t size = cardOk ? nextPhoto(name, jpeg) : 0;
+    int code = size ? sendPhoto(name, jpeg, size) : 0;
+    free(jpeg);
+    if (code == 200) movePhoto(name, "/sent");
+    if (code == 400) movePhoto(name, "/refused");  // the website will never take this one: do not let it block the rest
+    if (code == 200 || code == 400) wait = 200;
+    else if (!size) wait = 3000;
+    else wait = constrain(wait * 2, 5000UL, 300000UL);                       // server trouble: try less and less often
+    delay(wait);
+  }
+}
+#endif
 
 // ---------- requests from the main board ----------
 struct Request { unsigned number; uint32_t ms; int tries; };
@@ -162,8 +269,12 @@ void setup() {
   }
   if (!film) { Serial.println("No memory for pictures"); delay(5000); ESP.restart(); }
   if (!psramFound()) Serial.println("PSRAM not found: choose board AI Thinker ESP32-CAM. Photos will be late.");
+  cardLock = xSemaphoreCreateMutex();
   cardOk = startCard();
   cameraOk = startCamera();
+#ifdef WITH_WIFI
+  if (strlen(WIFI_1_NAME) && strlen(SERVER_URL)) xTaskCreatePinnedToCore(uploadJob, "upload", 12288, NULL, 1, NULL, 0);
+#endif
 }
 
 void loop() {
@@ -199,9 +310,11 @@ void loop() {
   if (cardOk && cameraOk && !testDone && now > 5000 && newest) {   // one photo at every start, to check aim and focus
     testDone = true;
     const Frame& f = frames[(newest - 1) % FRAMES];
+    xSemaphoreTake(cardLock, portMAX_DELAY);
     File out = SD_MMC.open("/start.jpg", FILE_WRITE);
     if (out) out.write(film + f.start, f.length);
     out.close();
+    xSemaphoreGive(cardLock);
   }
 
   // Wait until we are 100 ms past the moment, then pick the nearest picture.

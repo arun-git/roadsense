@@ -5,3 +5,4 @@ ml/data/
 ml/recordings/
 __pycache__/
 secrets.h
+local-data/

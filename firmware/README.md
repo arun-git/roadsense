@@ -49,7 +49,8 @@ Format both cards as **FAT32**. Mark one MAIN and one CAMERA.
 3. In `roadsense_esp32/`, copy `secrets.example.h`, call the copy `secrets.h`, fill it in. It never goes to GitHub.
 4. In `config.h`, set `LASER_BEHIND_WHEEL_M` to the distance you measured.
 5. Main board: choose *DOIT ESP32 DEVKIT V1*. Camera board: choose *AI Thinker ESP32-CAM*.
-6. To upload to the camera board, join GPIO0 to GND, press reset, upload, take the wire off, press reset. Pull the GPIO13 wire out while you do this.
+6. Want the photos on the website by themselves? Put a copy of the same `secrets.h` in `roadsense_camera/` too. Without it, the camera uses no Wi-Fi and the photos stay on its card.
+7. To upload to the camera board, join GPIO0 to GND, press reset, upload, take the wire off, press reset. Pull the GPIO13 wire out while you do this.
 
 ## First test: one part at a time
 
@@ -103,6 +104,8 @@ Open the Serial Monitor at 115200. A `status` line comes every 10 seconds (or ty
 | Doors, people walking, engine shaking | Ignored below 3 km/h, and small jolts on a flat road are ignored |
 | Code freezes | The board restarts itself within 20 s |
 | Garbled camera message | Has a checksum and is sent twice |
+| A photo cannot be sent yet | It stays in `photos/` on the camera's card and goes later. Sent ones move to `sent/`. Nothing is deleted |
+| The camera restarts when Wi-Fi is on (`Reason for starting: 9`) | The 5 V is too weak for camera and Wi-Fi together. Take `secrets.h` out of the camera folder, upload again, and load the photos from the card |
 | Photo number already used | Saved as `57_2.jpg`, nothing is overwritten |
 | `TEST_WITHOUT_GPS` left on | A real GPS fix above 15 km/h switches it off |
 

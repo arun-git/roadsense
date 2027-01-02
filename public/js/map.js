@@ -5,6 +5,8 @@
 //   map.line('routes', points, { color, weight, opacity }, 'tooltip text')
 //   map.dot('potholes', lat, lng, { color, radius, fill }, 'tooltip text')
 //   map.label('places', lat, lng, 'Gunjur')
+//   map.pin('spots', lat, lng, { color, size, text, selected, dashed }, onClick, 'tooltip text')
+//   map.onClick((lat, lng) => ...);  map.resize() when its box changed size;  map.goTo(lat, lng);  map.center()
 //   map.clear('potholes');  map.show('potholes', false);  map.fit(points);  map.pulse(lat, lng)
 
 const CENTER = [12.915, 77.72];
@@ -65,6 +67,16 @@ async function googleMap(el, key) {
       return add(name, new g.Marker({ map: gmap, position: { lat, lng }, icon: { path: g.SymbolPath.CIRCLE, scale: 0 },
         label: { text, fontSize: cls === 'school' ? '12px' : '11px', fontWeight: cls === 'school' ? '700' : '500', color: '#222' } }));
     },
+    pin(name, lat, lng, s, onClick, tip) {
+      const m = add(name, new g.Marker({ map: gmap, position: { lat, lng }, title: tip, zIndex: s.z || 10,
+        label: { text: s.text, color: '#fff', fontSize: '12px', fontWeight: '800' },
+        icon: { path: g.SymbolPath.CIRCLE, scale: s.size / 2, fillColor: s.color, fillOpacity: s.faded ? 0.55 : 1, strokeColor: s.selected ? '#f2b600' : '#fff', strokeWeight: s.selected ? 5 : 2 } }));
+      m.addListener('click', onClick);
+      return m;
+    },
+    onClick(fn) { gmap.addListener('click', (ev) => fn(ev.latLng.lat(), ev.latLng.lng())); },
+    goTo(lat, lng) { gmap.panTo({ lat, lng }); if (gmap.getZoom() < 16) gmap.setZoom(16); },
+    center() { const c = gmap.getCenter(); return [c.lat(), c.lng()]; },
     clear(name) { (layers[name] || []).forEach((o) => o.setMap(null)); layers[name] = []; },
     show(name, on) { on ? hidden.delete(name) : hidden.add(name); (layers[name] || []).forEach((o) => o.setMap(on ? gmap : null)); },
     fit(pts) { const b = new g.LatLngBounds(); pts.forEach((p) => b.extend(ll(p))); gmap.fitBounds(b, 40); },
@@ -79,8 +91,8 @@ async function googleMap(el, key) {
 // ---------------------------------------------------------------- Leaflet + OpenStreetMap
 async function leafletMap(el) {
   if (!window.L) {
-    loadCss('https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css');
-    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js');
+    loadCss('vendor/leaflet/leaflet.css'); // our own copy, so the map works without internet too
+    await loadScript('vendor/leaflet/leaflet.js');
   }
   const L = window.L;
   const lmap = L.map(el, { zoomControl: true, preferCanvas: true, zoomSnap: 0.25 }).setView(CENTER, ZOOM);
@@ -105,6 +117,19 @@ async function leafletMap(el) {
       const span = document.createElement('span'); span.textContent = text; // text, never HTML
       return L.marker([lat, lng], { interactive: false, icon: L.divIcon({ className: 'map-label ' + cls, html: span.outerHTML, iconSize: null }) }).addTo(group(name));
     },
+    pin(name, lat, lng, s, onClick, tip) {
+      const dot = document.createElement('span');
+      dot.className = `pin${s.selected ? ' selected' : ''}${s.faded ? ' faded' : ''}`;
+      dot.textContent = s.text;
+      const o = L.marker([lat, lng], { title: tip, alt: tip, zIndexOffset: (s.z || 0) * 10,
+        icon: L.divIcon({ className: '', html: dot.outerHTML, iconSize: [s.size, s.size] }) }).addTo(group(name));
+      o.getElement()?.firstChild.style.setProperty('--c', s.color);
+      return o.on('click', onClick);
+    },
+    onClick(fn) { lmap.on('click', (ev) => fn(ev.latlng.lat, ev.latlng.lng)); },
+    resize() { lmap.invalidateSize({ pan: false }); },
+    goTo(lat, lng) { lmap.setView([lat, lng], Math.max(16, lmap.getZoom())); },
+    center() { const c = lmap.getCenter(); return [c.lat, c.lng]; },
     clear(name) { group(name).clearLayers(); },
     show(name, on) { on ? group(name).addTo(lmap) : group(name).remove(); },
     fit(pts) { lmap.fitBounds(L.latLngBounds(pts), { padding: [30, 30] }); },

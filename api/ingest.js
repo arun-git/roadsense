@@ -11,8 +11,10 @@
 // }
 // kind, sure, depth_mm and photo are optional. photo 57 means 57.jpg on the camera's memory card.
 // Rows that make no sense are left out and counted in "skipped". Sending the same row twice is harmless.
+// Add "simulated": true for pretend data, so it stays labelled as simulated.
 // recorded_at is optional: if the GPS has no time yet, the server's clock is used.
 import { saveFromDevice, mode } from '../lib/store.js';
+import { keyIsRight } from '../lib/key.js';
 
 const MAX_ROWS = 500; // per request
 
@@ -49,16 +51,14 @@ function clean(list, kind) {
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'use POST' });
 
-  const expected = process.env.INGEST_KEY || (mode === 'demo' ? 'roadsense-demo' : null);
-  if (!expected) return res.status(500).json({ error: 'INGEST_KEY is not set on the server' });
-  if (req.headers['x-device-key'] !== expected) return res.status(401).json({ error: 'wrong or missing X-Device-Key' });
+  if (!keyIsRight(req, res)) return;
 
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
     if (!body.bus_id) throw new Error('bus_id is required');
     const readings = clean(body.readings, 'readings'), potholes = clean(body.potholes, 'potholes');
     const skipped = (body.readings?.length || 0) + (body.potholes?.length || 0) - readings.length - potholes.length;
-    const saved = await saveFromDevice(String(body.bus_id), readings, potholes);
+    const saved = await saveFromDevice(String(body.bus_id), readings, potholes, body.simulated === true);
     res.status(200).json({ ok: true, mode, saved, skipped });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });

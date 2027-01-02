@@ -15,6 +15,8 @@ School buses as road sensors. An ESP32 on each bus feels potholes and logs slow 
 | `api/ingest.js` | `POST /api/ingest`: the ESP32 sends data here | Software lead |
 | `api/data.js`, `api/config.js` | What the dashboard loads | Software lead |
 | `lib/store.js` | Talks to Supabase, or uses demo data if Supabase is not set up | Software lead |
+| `api/potholes.js`, `api/photo.js` | What the pothole dashboard loads and saves, and the photos | Software lead |
+| `public/potholes.html`, `public/js/potholes.js`, `public/js/spots.js` | The pothole dashboard, and the priority rule | Software lead |
 | `supabase/migrations/` | Database tables, two views, security rules. Run them in order | Software lead |
 | `supabase/seed.sql` | Simulated demo rows (generated) | Data lead |
 | `public/` | The dashboard (HTML, CSS, JS) | Software lead |
@@ -33,7 +35,7 @@ npm install
 npm run dev          # open http://localhost:3000
 ```
 
-With no Supabase settings it runs in **demo mode**: simulated data, and anything posted to `/api/ingest` is kept in memory until you stop the server.
+With no Supabase settings it runs in **demo mode**: simulated data, plus anything posted to it. Potholes, photos and repair status are kept in the folder `local-data/`, so a restart loses nothing. To start empty again, stop the server and delete that folder.
 
 In a second terminal, pretend to be a bus:
 
@@ -42,6 +44,16 @@ npm run fake-bus                 # BUS-A1 drives its route; watch the yellow dot
 node scripts/fake-bus.mjs BUS-F2 # another bus
 npm test                         # checks the analysis still works
 ```
+
+## The pothole dashboard
+
+Open http://localhost:3000/potholes. Every pothole with its photo, depth, place, times and priority, on a map and in a list. New detections appear by themselves within about 5 seconds.
+
+- **The same pothole again:** detections within 15 m are one pothole (GPS is not more exact than that). Each one adds 10 priority points. Depth adds 3 per cm up to 30, the jolt up to 20, each extra bus 5, and a pothole that comes back after a repair 25. Urgent is 100 or more, high 60, medium 35. The rule is in `public/js/spots.js`.
+- **Photos** arrive over Wi-Fi if the camera board has a `secrets.h` too. Otherwise press *Load memory card or photos* and choose the camera card's `photos` folder: `57.jpg` finds pothole 57 by itself.
+- **No Wi-Fi that day?** Load the main card's `rides` folder the same way. Loading a file twice does no harm.
+- **Try a pretend pothole** shows how it works. Pretend potholes are labelled simulated and never mix with real ones.
+- Changing anything needs the team key (`INGEST_KEY`). Without one set on your laptop it works straight away. Anyone with the web address can see the photos, so check them for faces and number plates.
 
 ## Run everything locally with Supabase in Docker
 
@@ -74,7 +86,7 @@ Useful: `npm run db:reset` wipes the database and reloads the seed. `npm run db:
 
 1. Create a free project at [supabase.com](https://supabase.com). Region: Mumbai (ap-south-1) is closest.
 2. Open **SQL Editor**, paste all of `supabase/migrations/001_schema.sql`, press Run.
-3. Paste all of `supabase/seed.sql` and Run (about 600 KB; if the editor complains, use `psql "<connection string>" -f supabase/seed.sql`).
+3. Do the same with `002_depth_and_photos.sql` and then `003_photos_and_status.sql`. Then paste all of `supabase/seed.sql` and Run (about 600 KB; if the editor complains, use `psql "<connection string>" -f supabase/seed.sql`).
 4. **Project Settings → API**: copy the Project URL and the `service_role` key.
 5. Make `.env.local` from `.env.example` and fill in `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and an `INGEST_KEY` (any long random word). Restart `npm run dev`. The pill at the top now says "Live: Supabase".
 
@@ -128,6 +140,10 @@ values ('BUS-OURS-1', 'SCH-OURS', 'Route 1', 40, 30, false);
 ```
 
 `recorded_at` is optional (server time is used). Up to 500 rows per list. `kind` (`pothole` or `breaker`), `sure`, `depth_mm` and `photo` are optional. Rows that make no sense, or lie outside a box around Bengaluru, are left out and counted in `skipped`. Sending the same row twice is harmless.
+
+`"simulated": true` next to `bus_id` keeps pretend data labelled as simulated.
+
+`POST /api/photo?key=BUS-A1/57` with a JPEG as the body (`Content-Type: application/octet-stream`) saves the photo of pothole 57 from BUS-A1. `GET` with the same key returns it. `GET /api/potholes` returns every detection, the photos we have and the repair status.
 
 `GET /api/data` returns schools, buses, routes, `pothole_spots`, `congestion_cells`, `recent_events`, `live_buses`.
 
