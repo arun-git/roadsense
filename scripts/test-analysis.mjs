@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { analyse, mergeNearbySpots } from '../public/js/analysis.js';
 import { potholeSpots } from '../public/js/aggregate.js';
+import { readPlaces } from '../public/js/places.js';
 import { buildSpots, readCard, photoNumber } from '../public/js/spots.js';
 import { dist, toMin, fmtMin } from '../public/js/geo.js';
 
@@ -119,6 +120,12 @@ test('20,000 detections are sorted out in under 3 seconds', () => {
   const start = Date.now();
   buildSpots({ events });
   assert.ok(Date.now() - start < 3000, Date.now() - start);
+});
+test('shops: named ones are read, odd answers do not crash', () => {
+  const list = readPlaces({ elements: [{ lat: 12.9, lon: 77.7, tags: { name: 'A1 Bakery', shop: 'bakery', opening_hours: '8-20' } },
+    { center: { lat: 12.9, lon: 77.7 }, tags: { name: 'City', amenity: 'place_of_worship' } }, { lat: 1, lon: 1, tags: { shop: 'yes' } }, { tags: { name: 'x', shop: 'y' } }, {}] });
+  assert.deepEqual(list.map((p) => [p.name, p.type, p.icon]), [['A1 Bakery', 'Bakery', '🍴'], ['City', 'Place of worship', '🛕']]);
+  for (const bad of [null, {}, { elements: 'no' }]) assert.deepEqual(readPlaces(bad), []);
 });
 test('files the Arduino sketches share are the same everywhere', () => {
   const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');

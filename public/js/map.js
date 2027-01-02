@@ -6,8 +6,11 @@
 //   map.dot('potholes', lat, lng, { color, radius, fill }, 'tooltip text')
 //   map.label('places', lat, lng, 'Gunjur')
 //   map.pin('spots', lat, lng, { color, size, text, selected, dashed }, onClick, 'tooltip text')
+//   map.views = [{ id, name }];  map.setView(id, say, near)   e.g. 'places' = with shops. say(text) gets messages to show
 //   map.onClick((lat, lng) => ...);  map.resize() when its box changed size;  map.goTo(lat, lng);  map.center()
 //   map.clear('potholes');  map.show('potholes', false);  map.fit(points);  map.pulse(lat, lng)
+
+import { loadPlaces } from './places.js';
 
 const CENTER = [12.915, 77.72];
 const ZOOM = 13;
@@ -40,10 +43,11 @@ async function googleMap(el, key) {
     setTimeout(() => fail(new Error('Google Maps timed out')), 10000);
   });
   const g = window.google.maps;
+  const quiet = [{ featureType: 'poi', stylers: [{ visibility: 'off' }] }, { featureType: 'transit', stylers: [{ visibility: 'off' }] }];
   const gmap = new g.Map(el, {
-    center: { lat: CENTER[0], lng: CENTER[1] }, zoom: ZOOM, mapTypeControl: false, streetViewControl: false,
-    styles: [{ featureType: 'poi', stylers: [{ visibility: 'off' }] }, { featureType: 'transit', stylers: [{ visibility: 'off' }] }],
+    center: { lat: CENTER[0], lng: CENTER[1] }, zoom: ZOOM, mapTypeControl: false, streetViewControl: false, styles: quiet,
   });
+  let clickFn = null;
   const layers = {}, hidden = new Set();
   const info = new g.InfoWindow();
   const add = (name, obj, tip) => {
@@ -53,8 +57,18 @@ async function googleMap(el, key) {
     return obj;
   };
   const ll = ([lat, lng]) => ({ lat, lng });
+  gmap.addListener('click', (ev) => { // true = this click was used, so Google should not open the shop under it
+    if (clickFn?.(ev.latLng.lat(), ev.latLng.lng()) && ev.placeId) ev.stop();
+  });
   return {
     kind: 'google',
+    views: [{ id: 'roads', name: 'Roads' }, { id: 'places', name: 'Shops and places' }, { id: 'satellite', name: 'Satellite' }],
+    setView(id, say, near) {
+      gmap.setMapTypeId(id === 'satellite' ? 'hybrid' : 'roadmap');
+      gmap.setOptions({ styles: id === 'roads' ? quiet : [] });
+      if (id !== 'roads' && gmap.getZoom() < 17) { if (near) gmap.setCenter(ll(near)); gmap.setZoom(17); }
+      say(id === 'places' ? 'Click a shop or place for its details' : '');
+    },
     line(name, pts, s = {}, tip) {
       return add(name, new g.Polyline({ map: gmap, path: pts.map(ll), strokeColor: s.color || '#333', strokeWeight: s.weight || 3, strokeOpacity: s.opacity ?? 1, zIndex: s.z || 1 }), tip);
     },
@@ -74,7 +88,8 @@ async function googleMap(el, key) {
       m.addListener('click', onClick);
       return m;
     },
-    onClick(fn) { gmap.addListener('click', (ev) => fn(ev.latLng.lat(), ev.latLng.lng())); },
+    onClick(fn) { clickFn = fn; },
+
     goTo(lat, lng) { gmap.panTo({ lat, lng }); if (gmap.getZoom() < 16) gmap.setZoom(16); },
     center() { const c = gmap.getCenter(); return [c.lat(), c.lng()]; },
     clear(name) { (layers[name] || []).forEach((o) => o.setMap(null)); layers[name] = []; },
@@ -126,6 +141,8 @@ async function leafletMap(el) {
       o.getElement()?.firstChild.style.setProperty('--c', s.color);
       return o.on('click', onClick);
     },
+    views: [{ id: 'roads', name: 'Roads' }, { id: 'places', name: 'Shops and places' }],
+    setView(id, say, near) { showPlaces(id === 'places', say, near); },
     onClick(fn) { lmap.on('click', (ev) => fn(ev.latlng.lat, ev.latlng.lng)); },
     resize() { lmap.invalidateSize({ pan: false }); },
     goTo(lat, lng) { lmap.setView([lat, lng], Math.max(16, lmap.getZoom())); },
@@ -138,6 +155,52 @@ async function leafletMap(el) {
       let r = 40; const t = setInterval(() => { r += 25; c.setRadius(r); if (r > 300) { clearInterval(t); c.remove(); } }, 60);
     },
   };
+
+  // ----- shops and places -----
+  let say = () => {}, placesOn = false, area = null, asking = null, timer = 0;
+  const layer = L.layerGroup();
+  function card(p) {                                  // textContent everywhere: these texts come from strangers
+    const box = document.createElement('div');
+    const line = (tag, text) => { if (text) box.append(Object.assign(document.createElement(tag), { textContent: text })); };
+    line('b', p.name); line('div', p.type); line('div', p.address);
+    line('div', p.hours && 'Open: ' + p.hours); line('div', p.phone && 'Phone: ' + p.phone);
+    box.append(Object.assign(document.createElement('a'), { textContent: 'See it on Google Maps', target: '_blank', rel: 'noopener',
+      href: `https://www.google.com/maps/search/${encodeURIComponent(p.name)}/@${p.lat},${p.lng},18z` }));
+    return box;
+  }
+  async function refresh() {
+    if (!placesOn) return;
+    if (lmap.getZoom() < 16) { layer.remove(); return say('Zoom in to see the shops and places'); }
+    layer.addTo(lmap);
+    if (area?.contains(lmap.getBounds())) return say(layer.getLayers().length ? 'Click a shop or place for its details' : 'OpenStreetMap knows no shops here');
+    asking?.abort();
+    const mine = asking = new AbortController();
+    const b = lmap.getBounds().pad(0.4);
+    say('Loading shops and places…');
+    try {
+      const list = await loadPlaces([b.getSouth(), b.getWest(), b.getNorth(), b.getEast()], mine.signal);
+      if (mine.signal.aborted || !placesOn) return;
+      layer.clearLayers();
+      for (const p of list) {
+        const el = document.createElement('span');
+        el.append(Object.assign(document.createElement('i'), { textContent: p.icon }), Object.assign(document.createElement('em'), { textContent: p.name }));
+        L.marker([p.lat, p.lng], { title: `${p.name}, ${p.type}`, alt: p.name, zIndexOffset: -5000, icon: L.divIcon({ className: 'shop', html: el.innerHTML, iconSize: [24, 24] }) })
+          .bindPopup(() => card(p)).addTo(layer);
+      }
+      area = b;
+      say(list.length ? 'Click a shop or place for its details' : 'OpenStreetMap knows no shops here');
+    } catch { if (!mine.signal.aborted && placesOn) { area = null; say('The shops could not be loaded. Move the map to try again.'); } }
+  }
+  lmap.on('popupopen popupclose', (ev) => el.classList.toggle('hasPopup', ev.type === 'popupopen')); // the legend makes room
+  const names = () => el.classList.toggle('shopNames', lmap.getZoom() >= 18);
+  lmap.on('moveend', () => { names(); clearTimeout(timer); if (placesOn) timer = setTimeout(refresh, 600); });
+  function showPlaces(on, sayFn, near) {
+    say = sayFn; placesOn = on;
+    if (!on) { asking?.abort(); layer.remove(); return say(''); }
+    if (lmap.getZoom() < 17) lmap.setView(near || lmap.getCenter(), 17);
+    names(); refresh();
+  }
+
   // OpenStreetMap tiles. If they cannot load (offline, or a strict web page),
   // the app draws its own simple road sketch instead (see basemap.js).
   let loaded = false;

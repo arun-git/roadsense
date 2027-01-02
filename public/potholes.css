@@ -46,6 +46,18 @@ label.btn{display:inline-flex;align-items:center}
 .pp .legend i.dot{width:14px;height:14px}
 .placing{position:absolute;z-index:600;top:12px;left:50%;transform:translateX(-50%);display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:center;width:max-content;max-width:calc(100% - 24px);padding:10px 14px;background:var(--bg);border:2px solid var(--yellow);border-radius:8px;font-weight:700}
 .isPlacing #map{cursor:crosshair}
+.isPlacing .leaflet-marker-icon,.isPlacing .leaflet-marker-icon *{pointer-events:none!important}
+.views{position:absolute;z-index:550;top:12px;right:12px;display:flex;background:var(--bg);border:1px solid var(--ink);border-radius:8px;overflow:hidden}
+.views button{min-height:40px;padding:0 12px;border:0;background:none;font-weight:600;font-size:14px;cursor:pointer}
+.views button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.mapsay{position:absolute;z-index:540;top:60px;right:12px;margin:0;padding:4px 10px;border-radius:6px;background:var(--bg);border:1px solid var(--rule);font-size:14px}
+.isPlacing .views,.isPlacing .mapsay{display:none}
+#map.hasPopup~.legend{display:none}
+.shop{display:flex;align-items:center;white-space:nowrap}
+.shop i{flex:none;display:grid;place-content:center;width:24px;height:24px;border-radius:50%;background:#fff;border:1px solid #777;font:normal 14px sans-serif}
+.shop em{display:none;margin-left:3px;font:600 12px "Archivo",sans-serif;color:#222;text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 3px #fff}
+.shopNames .shop em{display:inline}
+.leaflet-popup-content{font:14px/1.5 "Archivo",sans-serif}.leaflet-popup-content b{font-size:16px}
 
 .detail{overflow-y:auto;min-height:0;padding:16px;border-left:1px solid var(--rule);background:var(--bg)}
 .detail .head{display:flex;gap:12px;align-items:center}

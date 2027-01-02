@@ -52,6 +52,7 @@ Open http://localhost:3000/potholes. Every pothole with its photo, depth, place,
 - **The same pothole again:** detections within 15 m are one pothole (GPS is not more exact than that). Each one adds 10 priority points. Depth adds 3 per cm up to 30, the jolt up to 20, each extra bus 5, and a pothole that comes back after a repair 25. Urgent is 100 or more, high 60, medium 35. The rule is in `public/js/spots.js`.
 - **Photos** arrive over Wi-Fi if the camera board has a `secrets.h` too. Otherwise press *Load memory card or photos* and choose the camera card's `photos` folder: `57.jpg` finds pothole 57 by itself.
 - **No Wi-Fi that day?** Load the main card's `rides` folder the same way. Loading a file twice does no harm.
+- **Shops and places** (the switch on the map) shows what is around a pothole. With a Google Maps key these are Google's own shops, and there is a satellite view too. Without a key they come from OpenStreetMap, which knows fewer shops. Every pothole also links to Google Street View.
 - **Try a pretend pothole** shows how it works. Pretend potholes are labelled simulated and never mix with real ones.
 - Changing anything needs the team key (`INGEST_KEY`). Without one set on your laptop it works straight away. Anyone with the web address can see the photos, so check them for faces and number plates.
 

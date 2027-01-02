@@ -239,7 +239,7 @@ function renderDetail() {
     <table class="why"><tbody>${s.priority.why.map((w) => `<tr><td>${esc(w.label)}<small>${esc(w.rule)}</small></td><td>+${w.points}</td></tr>`).join('')}</tbody>
       <tfoot><tr><td>${esc(s.priority.level.name)}</td><td>${s.priority.points}</td></tr></tfoot></table>
     <h3>Location and times</h3>
-    <dl class="facts"><dt>Location</dt><dd>${s.lat.toFixed(6)}, ${s.lng.toFixed(6)}<br><a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lng}" target="_blank" rel="noopener">Open in Google Maps</a></dd>
+    <dl class="facts"><dt>Location</dt><dd>${s.lat.toFixed(6)}, ${s.lng.toFixed(6)}<br><a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lng}" target="_blank" rel="noopener">Open in Google Maps</a><br><a href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${s.lat},${s.lng}" target="_blank" rel="noopener">Look around in Street View</a></dd>
       <dt>First seen</dt><dd>${esc(when(s.first_seen))}</dd><dt>Last seen</dt><dd>${esc(when(s.last_seen))}</dd>
       <dt>Checked by</dt><dd>${s.events.some((e) => e.sure && e.peak_g) ? 'Jolt and laser agree' : s.sure ? 'Added by a person' : s.hits > 1 ? 'Felt more than once' : 'Felt once, not confirmed yet'}</dd></dl>
     <h3>Every detection (${s.hits})</h3>
@@ -501,14 +501,23 @@ function drawBasemap() { // no internet for the real map: a sketch of the main r
   render();
 }
 async function startMap(config) {
-  state.map = await createMap($('map'), { googleKey: config.googleMapsKey });
+  state.map = await createMap($('map'), { googleKey: new URLSearchParams(location.search).get('gmaps') || config.googleMapsKey });
   state.map.onBasemapNeeded = drawBasemap;
   if (state.map.needsBasemap) drawBasemap();
-  state.map.onClick((lat, lng) => { if (state.placing) askDetails(lat, lng); });
+  state.map.onClick((lat, lng) => { if (!state.placing) return false; askDetails(lat, lng); return true; });
+  const views = state.map.views, old = memory.get('view');
+  const show = (id) => {
+    memory.set('view', id);
+    $('views').innerHTML = views.map((v) => `<button data-v="${v.id}" aria-pressed="${v.id === id}">${v.name}</button>`).join('');
+    const s = find(state.selected) || visible().list[0]; // look around the chosen pothole, or the most urgent one
+    state.map.setView(id, (text) => { $('mapSay').textContent = text; $('mapSay').hidden = !text; }, s && [s.lat, s.lng]);
+  };
+  $('views').onclick = (e) => { const b = e.target.closest('[data-v]'); if (b) show(b.dataset.v); };
   render();
   const s = find(state.selected);
   if (s) state.map.goTo(s.lat, s.lng);
   else if (state.spots.length) state.map.fit(visible().list.length ? visible().list.map((x) => [x.lat, x.lng]) : state.spots.map((x) => [x.lat, x.lng]));
+  show(s && views.some((v) => v.id === old) ? old : 'roads'); // without a chosen pothole, start with the whole map
 }
 const config = await fetch('api/config').then((r) => r.json()).catch(() => ({}));
 await reload();
