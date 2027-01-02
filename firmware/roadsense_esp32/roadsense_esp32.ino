@@ -1,26 +1,25 @@
 /*
   RoadSense main board: ESP32 DevKit V1.
 
-  Finds potholes with the motion sensor, the trained model and the laser, writes them to the memory
-  card, tells the camera board which photo to keep, and uploads when it sees Wi-Fi.
+  Finds potholes with the motion sensor, the trained model and the laser, and sends them to the
+  website over a phone hotspot. No camera and no memory card: when the hotspot drops, everything
+  is kept in the ESP32's own memory (it survives switching off) and sent later.
 
   Settings and pins: config.h     Wi-Fi password: secrets.h (copy secrets.example.h)
   Wiring, first test and what each blink means: ../README.md
 
-  Libraries (Library Manager): "VL53L1X" by Pololu, "TinyGPSPlus" by Mikal Hart
+  Libraries (Library Manager): "VL53L0X" by Pololu, "TinyGPSPlus" by Mikal Hart
   Board package "esp32" by Espressif, 3.3 or newer. Board: "DOIT ESP32 DEVKIT V1"
 
   Four jobs run side by side, so that a slow one never makes us miss a pothole:
     sensorJob  reads motion + laser 50 times a second                    (most important)
     brainJob   decides what each jolt was, with the trained model (this takes longer than one reading)
-    loop       GPS, memory card, light, camera wire
-    uploadJob  Wi-Fi and the website, on the other processor core
+    loop       GPS, light, keyboard
+    uploadJob  Wi-Fi, the website and the ESP32's own memory, on the other processor core
 */
-#include <Preferences.h>
-#include <SD.h>
-#include <SPI.h>
+#include <LittleFS.h>
 #include <TinyGPSPlus.h>
-#include <VL53L1X.h>
+#include <VL53L0X.h>
 #include <Wire.h>
 #ifndef NO_WIFI
 #include <HTTPClient.h>
@@ -29,18 +28,21 @@
 #endif
 #include <esp_task_wdt.h>
 
+#include <type_traits>
 #include "brain.h"
+#include "cart.h"
 #include "config.h"
 #include "imu.h"
 #include "log.h"
 
 // ---------- shared between the jobs ----------
 void uploadJob(void*);
-RoadBrain brain;
-QueueHandle_t sampleQueue, rawQueue, eventQueue, unsentQueue;   // sensor -> brain, sensor -> card, brain -> loop, loop -> upload (no card)
-SemaphoreHandle_t cardLock;                        // only one job may use the card at a time
-volatile bool imuOk = false, laserOk = false, cardOk = false, uploading = false;
-volatile uint32_t imuFails = 0, laserFails = 0, rawLost = 0, uploaded = 0, late = 0;
+std::conditional_t<SMALL_CART, CartBrain, RoadBrain> brain;   // the cart has its own rules, see cart.h
+QueueHandle_t sampleQueue, eventQueue, lineQueue;  // sensor -> brain, brain -> loop, loop -> upload
+volatile bool imuOk = false, laserOk = false, storeOk = false, uploading = false;
+volatile bool online = false;                      // hotspot found and the website answers
+volatile bool potholeWaiting = false, showStored = false;
+volatile uint32_t imuFails = 0, laserFails = 0, lost = 0, uploaded = 0, late = 0;
 volatile int lastMm = -1, lastHttp = 0;
 volatile int64_t clockOffset = 0;                  // add to millis() to get the real time. 0 = not known
 
@@ -60,16 +62,29 @@ void setClock(int64_t offset) {
 
 // ==================== job 1: sensors ====================
 Imu imu;
-VL53L1X laser;
+VL53L0X laser;
+
+// Fetches a distance if a new one is ready, without waiting for it. mm = -1: the laser says the reading is no good.
+// (The library's own read function waits for the next reading, which would hold up the motion sensor.)
+bool readLaser(int& mm) {
+  uint8_t ready = laser.readReg(VL53L0X::RESULT_INTERRUPT_STATUS);
+  if (laser.last_status != 0 || (ready & 0x07) == 0) return false;
+  uint8_t status = (laser.readReg(VL53L0X::RESULT_RANGE_STATUS) & 0x78) >> 3;    // 11 = good
+  bool ok = laser.last_status == 0;
+  int got = laser.readReg16Bit(VL53L0X::RESULT_RANGE_STATUS + 10);
+  ok = ok && laser.last_status == 0;
+  laser.writeReg(VL53L0X::SYSTEM_INTERRUPT_CLEAR, 0x01);
+  if (!ok || laser.last_status != 0) return false;
+  mm = status == 11 && got > 20 && got < 2000 ? got : -1;
+  return true;
+}
 
 bool startLaser() {
   laser.setBus(&Wire);
   laser.setTimeout(60);
   if (!laser.init()) return false;
-  laser.setDistanceMode(VL53L1X::Short);           // up to 1.3 m, and copes best with sunlight
-  laser.setROISize(8, 8);                          // look at a smaller patch of road
-  if (!laser.setMeasurementTimingBudget(20000)) return false;
-  laser.startContinuous(20);
+  if (!laser.setMeasurementTimingBudget(33000)) return false;    // 33 ms each, about 30 readings a second
+  laser.startContinuous();
   return true;
 }
 
@@ -95,11 +110,10 @@ void sensorJob(void*) {
 
     // ----- laser: carry on without it if it fails, and keep trying to get it back -----
     if (laserOk) {
-      if (laser.dataReady() && laser.last_status == 0) {
-        laser.read(false);
+      int mm;
+      if (readLaser(mm)) {
         lastLaserData = now;
-        if (laser.last_status == 0 && laser.ranging_data.range_status == VL53L1X::RangeValid && laser.ranging_data.range_mm > 20)
-          s.mm = laser.ranging_data.range_mm;      // sunlight, puddles and dirt give an invalid reading: skipped
+        if (mm > 0) s.mm = mm;                     // sunlight, puddles and dirt give an invalid reading: skipped
       } else if (now - lastLaserData > 500) {
         laserOk = false;
         laserFails = laserFails + 1;
@@ -117,8 +131,7 @@ void sensorJob(void*) {
     if (imuOk) {
       if (imu.read(s.a, s.turn)) {
         misses = 0;
-        if (xQueueSend(sampleQueue, &s, 0) != pdTRUE) rawLost = rawLost + 1;
-        if (LOG_RAW && xQueueSend(rawQueue, &s, 0) != pdTRUE) rawLost = rawLost + 1;
+        if (xQueueSend(sampleQueue, &s, 0) != pdTRUE) lost = lost + 1;
       } else if (++misses > 5) {                   // one miss is a spark, six in a row is a loose wire
         imuOk = false;
         imuFails = imuFails + 1;
@@ -147,97 +160,30 @@ void brainJob(void*) {
   }
 }
 
-// ==================== memory card ====================
-File rideFile, rawFile;
-unsigned rideNumber = 0, cardStarts = 0;
-char rawBuffer[4096];
-int rawLength = 0;
-bool rawFull = false;
-uint32_t lastCardTry = 0;
-
-String ridePath(const char* folder, unsigned n) {
-  char p[32];
-  snprintf(p, sizeof(p), "/%s/%05u.csv", folder, n);
-  return p;
-}
-
-unsigned lastRide() {                              // the highest file number already on the card
-  unsigned top = 0;
-  File dir = SD.open("/rides");
-  if (!dir) return 0;
-  for (String name = dir.getNextFileName(); name.length(); name = dir.getNextFileName()) {
-    unsigned n = strtoul(name.c_str() + name.lastIndexOf('/') + 1, NULL, 10);
-    if (n > top) top = n;
-    esp_task_wdt_reset();
-  }
-  return top;
-}
-
-bool startCard() {                                 // call with cardLock held
-  lastCardTry = millis();
-  cardStarts++;
-  rideFile.close();
-  rawFile.close();
-  SD.end();
-  if (!SD.begin(PIN_SD_CS, SPI, 4000000) && !SD.begin(PIN_SD_CS, SPI, 1000000)) return false;   // slower for long wires
-  if (SD.cardType() == CARD_NONE) return false;
-  SD.mkdir("/rides");
-  SD.mkdir("/raw");
-  rideNumber = lastRide() + 1;                     // never write over an older ride
-  while (SD.exists(ridePath("rides", rideNumber).c_str())) rideNumber++;
-  rideFile = SD.open(ridePath("rides", rideNumber), FILE_WRITE);
-  if (LOG_RAW) {
-    rawFile = SD.open(ridePath("raw", rideNumber), FILE_WRITE);
-    if (rawFile) rawFile.print("ms,ax,ay,az,gx,gy,gz,laser_mm\n");
-    rawLength = 0;
-    rawFull = !rawFile;
-  }
-  return (bool)rideFile;
-}
-
-// Saves one line. Without a card it goes straight to the upload job instead.
+// Hands one line to the upload job, which sends it or stores it.
 void save(const char* line) {
-  Serial.print(line);
-  if (cardOk) {
-    xSemaphoreTake(cardLock, portMAX_DELAY);
-    bool ok = rideFile.print(line) == strlen(line);
-    rideFile.flush();                              // so a power cut loses nothing
-    if (!ok || rideFile.getWriteError()) cardOk = false;
-    xSemaphoreGive(cardLock);
-    if (cardOk) return;
-  }
+  if (line[0] != 'R') Serial.print(line);          // the place every 2 s would only push the potholes off the screen
   if (line[0] == 'N') return;
-  if (xQueueSend(unsentQueue, line, 0) != pdTRUE) {   // full: drop the oldest
+  char full[LINE_MAX_CHARS] = {};
+  strlcpy(full, line, sizeof(full));
+  if (xQueueSend(lineQueue, full, 0) != pdTRUE) {  // full: drop the oldest
     char old[LINE_MAX_CHARS];
-    xQueueReceive(unsentQueue, old, 0);
-    xQueueSend(unsentQueue, line, 0);
+    xQueueReceive(lineQueue, old, 0);
+    xQueueSend(lineQueue, full, 0);
+    lost = lost + 1;
   }
-}
-
-void saveRaw() {
-  Sample r;
-  while (rawLength < (int)sizeof(rawBuffer) - 100 && xQueueReceive(rawQueue, &r, 0) == pdTRUE)
-    if (cardOk && !rawFull)
-      rawLength += snprintf(rawBuffer + rawLength, sizeof(rawBuffer) - rawLength, "%lu,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%d\n",
-                            (unsigned long)r.ms, r.a[0], r.a[1], r.a[2], r.turn[0], r.turn[1], r.turn[2], r.mm);
-  if (rawLength < (int)sizeof(rawBuffer) - 100) return;
-  if (cardOk && !rawFull) {
-    xSemaphoreTake(cardLock, portMAX_DELAY);
-    if ((int)rawFile.write((uint8_t*)rawBuffer, rawLength) != rawLength) rawFull = true;   // keep the potholes, stop the extras
-    rawFile.flush();
-    xSemaphoreGive(cardLock);
-  }
-  rawLength = 0;
+  if (line[0] == 'E') potholeWaiting = true;
 }
 
 // ==================== job 3: loop ====================
 TinyGPSPlus gps;
 Track track;
-Preferences memory;                                // survives switching off
-HardwareSerial gpsWire(2), cameraWire(1);
-unsigned photoNumber = 0;
+HardwareSerial gpsWire(2);
 uint32_t lastGpsByte = 0, lastReading = 0, lastStatus = 0, potholes = 0, breakers = 0, noPlace = 0;
 int movesSeen = 0;
+char lastFound[60] = "nothing yet";
+uint32_t lastFoundMs = 0;
+volatile uint32_t storedBytes = 0;                 // kept inside the ESP32, still to be sent
 
 void readGps() {
   while (gpsWire.available()) {
@@ -269,36 +215,40 @@ void readGps() {
   brain.speed = track.fresh(millis(), 5000) ? track.speed() : 0;
 }
 
-void tellCamera(unsigned photo, uint32_t whenMs) {
-  char line[32];
-  for (int i = 0; i < 2; i++) {                    // twice, in case one gets garbled. The camera ignores the copy
-    cameraLine(line, photo, millis() - whenMs);
-    cameraWire.print(line);
-  }
-}
-
 void handleEvent(const RoadEvent& e) {
   Fix place;
   if (!track.at(e.joltMs, place)) { noPlace++; return; }           // a pothole nobody can find is no use
   char line[LINE_MAX_CHARS];
-  if (e.kind == POTHOLE) {
-    potholes++;
-    photoNumber++;
-    memory.putUInt("photo", photoNumber);          // remembered, so photo 57 is never used twice
-    tellCamera(photoNumber, e.holeMs);
-  } else breakers++;
-  eventLine(line, realTime(e.joltMs), place, e.peakG, e.kind == BREAKER, e.sure, e.depthMm, e.kind == POTHOLE ? photoNumber : 0);
+  if (e.kind == POTHOLE) potholes++;
+  else breakers++;
+  eventLine(line, realTime(e.joltMs), place, e.peakG, e.kind == BREAKER, e.sure, e.depthMm, 0);   // 0 = no photo
   save(line);
+  if (e.kind == BREAKER) snprintf(lastFound, sizeof(lastFound), "SPEED BUMP%s", e.sure ? "" : ", not sure");
+  else if (e.depthMm > 0) snprintf(lastFound, sizeof(lastFound), "POTHOLE %.1f cm deep%s", e.depthMm / 10.0, e.sure ? "" : ", not sure: no jolt felt");
+  else snprintf(lastFound, sizeof(lastFound), "POTHOLE, depth not measured");
+  lastFoundMs = lastStatus = millis();             // and no status for the next 10 seconds, so this stays on the screen
+  Serial.printf("\n**************************************\n>>> %s\n**************************************\n\n", lastFound);
+}
+
+// Which motion sensor answered. They all work the same here.
+const char* sensorName() {
+  switch (imu.chip) {
+    case 0x68: return "MPU6050";
+    case 0x70: return "MPU6500";
+    case 0x71: return "MPU9250";
+    case 0x00: case 0xFF: return "none";
+    default: return "other";
+  }
 }
 
 // What is wrong, most important first. The light blinks this many times, then pauses.
-//   0 fine   1 waiting for GPS   2 motion sensor   3 memory card   4 laser   5 box has come loose
+//   0 fine   1 waiting for GPS   2 motion sensor   3 hotspot or website   4 laser   5 box has come loose
 int problem() {
   if (!imuOk) return 2;
   if (brain.loose()) return 5;
-  if (!cardOk) return 3;
   if (!laserOk) return 4;
   if (!track.fresh(millis(), 5000)) return 1;
+  if (!online && strlen(WIFI_1_NAME)) return 3;    // still logging: the lines are kept inside the ESP32
   return 0;
 }
 
@@ -314,18 +264,53 @@ void light() {
 }
 
 void printStatus() {
-  Serial.printf("N,status,problem=%d,speed=%.1f,laser=%d,normal=%d,up=%.2f,level=%d,shaking=%.3f,sats=%lu,gps_wire=%s,clock=%d,ride=%u,"
-                "potholes=%lu,breakers=%lu,no_place=%lu,photo=%u,uploaded=%lu,http=%d,imu_fails=%lu,laser_fails=%lu,raw_lost=%lu,late=%lu,free=%lu\n",
-                problem(), (float)brain.speed, (int)lastMm, brain.normalMm(), brain.upNow, brain.level, brain.usualShaking(),
-                (unsigned long)gps.satellites.value(), !lastGpsByte || millis() - lastGpsByte > 3000 ? "silent" : "ok", clockOffset != 0, rideNumber,
-                (unsigned long)potholes, (unsigned long)breakers, (unsigned long)noPlace, photoNumber, (unsigned long)uploaded, (int)lastHttp,
-                (unsigned long)imuFails, (unsigned long)laserFails, (unsigned long)rawLost, (unsigned long)late, (unsigned long)ESP.getFreeHeap());
+  static const char* const MEANING[] = {"all fine", "no location yet", "motion sensor not answering", "no hotspot or website (still detecting)",
+                                        "laser not answering", "box has come loose"};
+  int p = problem();
+  Serial.println("\n---------- status ----------");
+  Serial.printf("problem    = %d  (%s)\n", p, MEANING[p]);
+  Serial.printf("sensor     = %s\n", sensorName());
+  Serial.printf("laser      = %d mm\n", (int)lastMm);
+  Serial.printf("normal     = %d mm%s\n", brain.normalMm(), brain.normalMm() < 0 ? "  (still learning: keep it still)" : "");
+  Serial.printf("up         = %.2f g\n", brain.upNow);
+  Serial.printf("level      = %d\n", brain.level);
+  Serial.printf("potholes   = %lu\n", (unsigned long)potholes);
+  Serial.printf("breakers   = %lu\n", (unsigned long)breakers);
+  if (lastFoundMs) Serial.printf("last found = %s, %lu s ago\n", lastFound, (unsigned long)((millis() - lastFoundMs) / 1000));
+  else Serial.printf("last found = %s\n", lastFound);
+  Serial.println("--- website ---");
+  Serial.printf("online     = %d\n", (int)online);
+  Serial.printf("clock      = %d\n", clockOffset != 0);
+  Serial.printf("http       = %d\n", (int)lastHttp);
+  Serial.printf("uploaded   = %lu\n", (unsigned long)uploaded);
+  Serial.printf("waiting    = %u\n", (unsigned)uxQueueMessagesWaiting(lineQueue));
+  Serial.printf("stored_kb  = %lu\n", (unsigned long)(storedBytes / 1024));
+  Serial.println("----------------------------");
 }
 
-// Type in the Serial Monitor:  s = status    p = pretend pothole (tests card, camera and upload)
+// Everything else, for finding a fault.
+void printMore() {
+  Serial.println("\n---------- more ----------");
+  Serial.printf("speed       = %.1f km/h\n", (float)brain.speed);
+  Serial.printf("shaking     = %.3f g\n", brain.usualShaking());
+  Serial.printf("sats        = %lu\n", (unsigned long)gps.satellites.value());
+  Serial.printf("gps_wire    = %s\n", !lastGpsByte || millis() - lastGpsByte > 3000 ? "silent" : "ok");
+  Serial.printf("no_place    = %lu\n", (unsigned long)noPlace);
+  Serial.printf("store       = %d\n", (int)storeOk);
+  Serial.printf("imu_fails   = %lu\n", (unsigned long)imuFails);
+  Serial.printf("laser_fails = %lu\n", (unsigned long)laserFails);
+  Serial.printf("lost        = %lu\n", (unsigned long)lost);
+  Serial.printf("late        = %lu\n", (unsigned long)late);
+  Serial.printf("free        = %lu\n", (unsigned long)ESP.getFreeHeap());
+  Serial.println("--------------------------");
+}
+
+// Type in the Serial Monitor:  s = status    m = more values    p = pretend pothole (tests the upload)    d = show what is still stored
 void readKeyboard() {
   int c = Serial.read();
   if (c == 's') printStatus();
+  if (c == 'm') printMore();
+  if (c == 'd') showStored = true;
   if (c == 'p') {
     RoadEvent e = {POTHOLE, false, millis() - 1000, millis() - 500, 0.5f, -1, 0};
     if (!track.fresh(millis(), 5000)) Serial.println("No GPS yet. Go outside, or set TEST_WITHOUT_GPS to true.");
@@ -340,38 +325,31 @@ void setup() {
   if (TEST_WITHOUT_GPS) Serial.println("\nTEST MODE: using a pretend place and speed. Set TEST_WITHOUT_GPS to false in config.h for a real ride.");
   Serial.printf("\nRoadSense %s. Reason for starting: %d (1 = power on, 9 = power too weak, 5 to 7 = it froze)\n", BUS_ID, (int)esp_reset_reason());
 
+  storeOk = LittleFS.begin(true);                  // the very first time this clears the space, which can take a while
+  if (storeOk) LittleFS.mkdir("/wait");
+  else Serial.println("N,cannot use the ESP32's own memory: without a hotspot only the newest 100 lines are kept");
+
   esp_task_wdt_config_t dog = {};                  // restart if a job hangs for 20 s
   dog.timeout_ms = 20000;
   dog.trigger_panic = true;
   esp_task_wdt_reconfigure(&dog);
   enableLoopWDT();
 
-  gpsWire.setRxBufferSize(2048);                   // two seconds of GPS, in case the card is slow
+  gpsWire.setRxBufferSize(2048);                   // two seconds of GPS, in case we are busy
   gpsWire.begin(9600, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
-  cameraWire.begin(9600, SERIAL_8N1, -1, PIN_CAM);
-  memory.begin("roadsense");
-  photoNumber = memory.getUInt("photo", 0);
 
   brain.laserBehindWheel = LASER_BEHIND_WHEEL_M;
-  brain.dipMm = DIP_MM;
+  brain.dipMm = SMALL_CART ? CART_MIN_MM : DIP_MM;
   brain.minSpeed = MIN_SPEED_KMH;
 
   sampleQueue = xQueueCreate(50, sizeof(Sample));                  // 1 second, while the model is thinking
-  rawQueue = xQueueCreate(LOG_RAW ? 250 : 1, sizeof(Sample));      // 5 seconds, while the card is busy
   eventQueue = xQueueCreate(20, sizeof(RoadEvent));
-  unsentQueue = xQueueCreate(100, LINE_MAX_CHARS);
-  cardLock = xSemaphoreCreateMutex();
-  if (!sampleQueue || !rawQueue || !eventQueue || !unsentQueue || !cardLock) ESP.restart();
+  lineQueue = xQueueCreate(100, LINE_MAX_CHARS);
+  if (!sampleQueue || !eventQueue || !lineQueue) ESP.restart();
 
   xTaskCreatePinnedToCore(sensorJob, "sensors", 4096, NULL, 10, NULL, 1);
   xTaskCreatePinnedToCore(brainJob, "brain", 4096, NULL, 5, NULL, 1);
-  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-  xSemaphoreTake(cardLock, portMAX_DELAY);
-  cardOk = startCard();
-  xSemaphoreGive(cardLock);
-#ifndef NO_WIFI
-  if (strlen(WIFI_1_NAME)) xTaskCreatePinnedToCore(uploadJob, "upload", 12288, NULL, 1, NULL, 0);
-#endif
+  xTaskCreatePinnedToCore(uploadJob, "upload", 12288, NULL, 1, NULL, 0);
 }
 
 void loop() {
@@ -383,7 +361,6 @@ void loop() {
 
   RoadEvent e;
   if (xQueueReceive(eventQueue, &e, 0) == pdTRUE) handleEvent(e);
-  if (LOG_RAW) saveRaw();
 
   if (now - lastReading >= READING_EVERY_MS) {
     lastReading = now;
@@ -402,152 +379,221 @@ void loop() {
     snprintf(line, sizeof(line), "N,box moved %d times,%.6f,%.6f%s\n", movesSeen, f.lat, f.lng, brain.loose() ? ",CHECK MOUNTING: stopped logging potholes" : "");
     save(line);
   }
-  if (!cardOk && now - lastCardTry > 20000) {      // pulled out, loose or full: keep trying
-    xSemaphoreTake(cardLock, portMAX_DELAY);
-    cardOk = startCard();
-    xSemaphoreGive(cardLock);
-  }
-  if (now - lastStatus > 10000) { lastStatus = now; printStatus(); }
-  static uint32_t lastHello = 0;                   // so the camera board can tell that the wire works
-  if (now - lastHello > 5000) { lastHello = now; tellCamera(0, now); }
+  if (millis() - lastStatus > 10000) { lastStatus = millis(); printStatus(); }
   delay(2);
 }
 
 // ==================== job 4: upload ====================
+// The only job that touches the ESP32's own memory, so nothing has to wait for it.
+// Writing there stops the sensors for a moment (about 1/20 s), so we only do it when there is no
+// hotspot, and then many lines at a time. A pothole is stored at once.
+char held[12][LINE_MAX_CHARS];                     // lines we are busy with
+int heldCount = 0;
+unsigned oldest = 1, newest = 1;                   // the files still waiting: /wait/00001.csv and so on
+uint32_t sentUpTo = 0;                             // how much of the oldest file the website already has
+const uint32_t FILE_BYTES = 32000;
+
+String waitPath(unsigned n) {
+  char p[24];
+  snprintf(p, sizeof(p), "/wait/%05u.csv", n);
+  return p;
+}
+
+void findStored() {                                // what was left from before we were switched off
+  unsigned low = 0, high = 0;
+  storedBytes = 0;
+  File dir = LittleFS.open("/wait");
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+    const char* slash = strrchr(f.name(), '/');
+    unsigned n = strtoul(slash ? slash + 1 : f.name(), NULL, 10);
+    if (!n) continue;
+    if (!low || n < low) low = n;
+    if (n > high) high = n;
+    storedBytes = storedBytes + f.size();
+  }
+  oldest = low ? low : 1;
+  newest = high ? high : 1;
+}
+
+void forgetOldest() {
+  LittleFS.remove(waitPath(oldest));
+  sentUpTo = 0;
+  if (oldest == newest) newest++;
+  oldest++;
+  findStored();
+}
+
+void takeLines() {
+  while (heldCount < 12 && xQueueReceive(lineQueue, held[heldCount], 0) == pdTRUE) heldCount++;
+}
+
+// Moves everything that waits in working memory to the ESP32's own memory.
+void store() {
+  if (!storeOk) return;
+  potholeWaiting = false;
+  takeLines();
+  if (!heldCount) return;
+  if (LittleFS.totalBytes() - LittleFS.usedBytes() < 2 * FILE_BYTES && oldest < newest) {
+    lost = lost + 1;
+    forgetOldest();                                // full after many hours: the newest matter most
+  }
+  File f = LittleFS.open(waitPath(newest), "a");
+  bool ok = f;
+  while (ok && heldCount) {
+    for (int i = 0; i < heldCount && ok; i++) {
+      ok = f.print(held[i]) == strlen(held[i]);
+      if (ok) storedBytes = storedBytes + strlen(held[i]);
+    }
+    if (!ok) break;
+    heldCount = 0;
+    takeLines();
+  }
+  uint32_t size = f ? f.size() : 0;
+  f.close();
+  if (!ok) { storeOk = false; Serial.println("N,storing inside the ESP32 failed"); return; }
+  if (size > FILE_BYTES) newest++;
+}
+
+void printStored() {                               // copy these lines into a .csv file to load them on the website by hand
+  Serial.println("N,stored lines start");
+  for (unsigned n = oldest; n <= newest; n++) {
+    File f = LittleFS.exists(waitPath(n)) ? LittleFS.open(waitPath(n)) : File();
+    while (f && f.available()) {
+      Serial.write(f.read());
+    }
+  }
+  Serial.println("N,stored lines end");
+}
+
 #ifndef NO_WIFI
-Message message;
-NetworkClientSecure secure;
-NetworkClient plain;                               // for a laptop at http://192.168...
+// An https address needs 200 KB more program space than an http one, for the encryption. It is only built
+// in when SERVER_URL starts with https. Then the sketch does not fit the usual board choice: see ../README.md.
+constexpr bool HTTPS = SERVER_URL[0] && SERVER_URL[1] && SERVER_URL[2] && SERVER_URL[3] && SERVER_URL[4] == 's';
 
-// Where we got to is kept on the card itself, so a different card starts from its own place.
-bool loadPlace(unsigned& ride, uint32_t& at) {
-  File f = SD.open("/sent.txt");
-  if (!f) return false;
-  String s = f.readStringUntil('\n');
-  f.close();
-  unsigned long a;
-  return sscanf(s.c_str(), "%u,%lu!", &ride, &a) == 2 && s.indexOf('!') > 0 && ((at = a), true);
-}
-void savePlace(unsigned ride, uint32_t at) {
-  File f = SD.open("/sent.txt", FILE_WRITE);
-  if (f) f.printf("%u,%lu!\n", ride, (unsigned long)at);
-  f.close();
+bool openUrl(HTTPClient& http) {
+  if constexpr (HTTPS) {
+    static NetworkClientSecure secure;
+    secure.useBuiltinCACertBundle();               // checks that the website is really ours
+    secure.setHandshakeTimeout(12);
+    return http.begin(secure, SERVER_URL);
+  } else {
+    static NetworkClient plain;
+    return http.begin(plain, SERVER_URL);
+  }
 }
 
-bool post() {
+bool wifiUp() {
+  static bool was = false;
+  static int network = 1;
+  static uint32_t lastTry = 0;
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (up && !was) {
+    Serial.printf("N,wifi connected,%s,this box is %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+    if (TEST_WITHOUT_GPS) configTime(0, 0, "pool.ntp.org", "time.google.com");
+  }
+  if (was && !up) { Serial.println("N,wifi lost: keeping everything inside"); lastTry = 0; }
+  was = up;
+  if (up || (lastTry && millis() - lastTry < 15000)) return up;
+  lastTry = millis();
+  network = !network;                              // take turns
+  if (!strlen(network ? WIFI_2_NAME : WIFI_1_NAME)) network = !network;
+  const char* name = network ? WIFI_2_NAME : WIFI_1_NAME;
+  if (!strlen(name)) return false;
+  WiFi.disconnect();
+  WiFi.begin(name, network ? WIFI_2_PASSWORD : WIFI_1_PASSWORD);
+  return false;
+}
+
+bool post(const char* body) {
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(10000);
-  bool https = strncmp(SERVER_URL, "https", 5) == 0;
-  if (!(https ? http.begin(secure, SERVER_URL) : http.begin(plain, SERVER_URL))) return false;
+  if (!openUrl(http)) return false;
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Key", DEVICE_KEY);
-  const char* body = message.json(BUS_ID);
   lastHttp = http.POST((uint8_t*)body, strlen(body));
   bool ok = lastHttp == 200;
-  if (!ok) Serial.printf("N,upload answer %d: %s\n", (int)lastHttp, lastHttp > 0 ? http.getString().substring(0, 200).c_str() : "no connection");
+  if (!ok) Serial.printf("N,upload answer %d: %s\n", (int)lastHttp, lastHttp > 0 ? http.getString().substring(0, 200).c_str() : "no connection. Is SERVER_URL right, and is the laptop on this hotspot?");
   http.end();
   return ok;
 }
+#else
+bool wifiUp() { return false; }
+bool post(const char*) { return false; }
+#endif
 
-// Sends one batch from the card. 1 = sent something, 0 = nothing to send, -1 = failed.
-int sendFromCard() {
-  static unsigned ride = 0;
-  static uint32_t at = 0;
-  static unsigned loadedFor = 0;                   // a card was put in: read where we got to on that card
-  uint32_t next = at;
-  xSemaphoreTake(cardLock, portMAX_DELAY);
-  if (loadedFor != cardStarts) {
-    if (!loadPlace(ride, at)) { ride = 1; at = 0; }
-    if (ride > rideNumber) { ride = 1; at = 0; }
-    loadedFor = cardStarts;
+Message message;
+
+// Each of these: 1 = sent something, 0 = nothing to send, -1 = failed.
+int sendStored() {
+  if (!storeOk || !storedBytes) return 0;
+  if (!LittleFS.exists(waitPath(oldest))) {
+    if (oldest < newest) { oldest++; sentUpTo = 0; return 1; }
+    return 0;
   }
-  next = at;
-  bool ended = true;
+  File f = LittleFS.open(waitPath(oldest));
+  if (!f || !f.seek(sentUpTo)) { f.close(); forgetOldest(); return 1; }
   message.start();
-  File f = SD.open(ridePath("rides", ride));
-  if (f && f.seek(at)) {
-    uint32_t until = millis() + 800;               // do not keep the card from the pothole logger for long
-    char line[LINE_MAX_CHARS + 1];
-    int n = 0;
-    ended = false;
-    for (;;) {
-      int c = f.read();
-      if (c < 0) { ended = f.position() >= f.size(); break; }      // a half-written last line is left for later
-      if (n < LINE_MAX_CHARS) line[n++] = c;
-      if (c != '\n') continue;
-      line[n] = 0;
-      if (!message.add(line)) break;               // full
-      next = f.position();
-      n = 0;
-      if ((int32_t)(millis() - until) > 0) break;
-    }
+  uint32_t next = sentUpTo;
+  char line[LINE_MAX_CHARS + 1];
+  int n = 0;
+  bool ended = false;
+  for (;;) {
+    int c = f.read();
+    if (c < 0) { ended = true; break; }
+    if (n < LINE_MAX_CHARS) line[n++] = c;
+    if (c != '\n') continue;
+    line[n] = 0;
+    if (!message.add(line)) break;                 // full
+    next = f.position();
+    n = 0;
   }
-  else if (!SD.exists("/rides")) ended = false;    // the card is gone, not the file: do not skip this ride
   f.close();
-  xSemaphoreGive(cardLock);
-
-  bool sent = message.rows > 0;
-  if (sent && !post()) return -1;
-  if (sent) uploaded = uploaded + message.rows;
-  bool more = ended && ride < rideNumber;          // finished an older ride: go to the next one
-  if (next == at && !more) return 0;
-  at = next;
-  if (more) { ride++; at = 0; }
-  xSemaphoreTake(cardLock, portMAX_DELAY);
-  if (loadedFor == cardStarts) savePlace(ride, at);
-  xSemaphoreGive(cardLock);
+  if (message.rows && !post(message.json(BUS_ID))) return -1;
+  uploaded = uploaded + message.rows;
+  sentUpTo = next;
+  if (ended) forgetOldest();
   return 1;
 }
 
-int sendFromMemory() {                             // no card: send what we still hold
-  static char held[10][LINE_MAX_CHARS];            // kept until the website says it has them
-  static int count = 0;
-  while (count < 10 && xQueueReceive(unsentQueue, held[count], 0) == pdTRUE) count++;
-  if (!count) return 0;
+int sendNew() {
+  takeLines();
+  if (!heldCount) return 0;
+  potholeWaiting = false;
   message.start();
-  for (int i = 0; i < count; i++) message.add(held[i]);
-  if (message.rows && !post()) return -1;
+  for (int i = 0; i < heldCount; i++) message.add(held[i]);
+  if (message.rows && !post(message.json(BUS_ID))) { potholeWaiting = true; return -1; }
   uploaded = uploaded + message.rows;
-  count = 0;
+  heldCount = 0;                                   // only now: the website says it has them
   return 1;
 }
 
 void uploadJob(void*) {
   // Not watched by the watchdog: a slow website must never restart a board that is logging fine.
-  secure.useBuiltinCACertBundle();                 // checks that the website is really ours
-  secure.setHandshakeTimeout(12);
+  if (storeOk) findStored();
+#ifndef NO_WIFI
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  int network = 0;
-  uint32_t wait = 5000;
+#endif
+  uint32_t lastTry = 0, wait = 0;
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) {
-      const char* name = network ? WIFI_2_NAME : WIFI_1_NAME;
-      if (strlen(name)) {
-        WiFi.disconnect();
-        WiFi.begin(name, network ? WIFI_2_PASSWORD : WIFI_1_PASSWORD);
-        for (int i = 0; i < 24 && WiFi.status() != WL_CONNECTED; i++) delay(500);
-      }
-      if (WiFi.status() != WL_CONNECTED) {
-        network = !network;
-        delay(10000);
-        continue;
-      }
-      Serial.println("N,wifi connected");
-      if (TEST_WITHOUT_GPS) configTime(0, 0, "pool.ntp.org", "time.google.com");
-    }
-    int result = 0;
-    if (strlen(SERVER_URL)) {
+    if (showStored) { showStored = false; printStored(); }
+    bool up = wifiUp() && strlen(SERVER_URL);
+    if (!up) { online = false; wait = 0; }
+    else if (millis() - lastTry >= wait) {
       uploading = true;
-      if (cardOk) result = sendFromCard();
-      if (result == 0) result = sendFromMemory();
+      int result = sendNew();                      // new potholes first, so the map is live
+      if (result >= 0) {
+        int older = sendStored();
+        if (older) result = older;
+      }
       uploading = false;
+      lastTry = millis();
+      online = result >= 0;
+      if (result < 0) wait = constrain(wait * 2, 5000, 60000);     // server trouble: try less and less often
+      else wait = result > 0 && storedBytes ? 200 : 2000;
     }
-    if (result < 0) wait = min(wait * 2, (uint32_t)300000);        // server trouble: try less and less often
-    else wait = result > 0 ? 200 : 10000;
-    if (wait < 5000 && result < 0) wait = 5000;
-    delay(wait);
+    if (!online && (potholeWaiting || heldCount + uxQueueMessagesWaiting(lineQueue) >= 40)) store();
+    delay(100);
   }
 }
-#endif
