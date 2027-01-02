@@ -10,8 +10,8 @@ School buses as road sensors. An ESP32 on each bus feels potholes and logs slow 
 
 | Folder / file | What it does | Who owns it |
 | --- | --- | --- |
-| `firmware/roadsense_esp32/` | Main board: motion, laser, GPS, memory card, model, upload ([wiring and first test](firmware/README.md)) | Hardware lead |
-| `firmware/roadsense_camera/` | Camera board: saves a photo of each pothole | Hardware lead |
+| `firmware/roadsense_esp32/` | Main board: motion, laser, GPS, model, storage and upload ([wiring and first test](firmware/README.md)) | Hardware lead |
+| `firmware/roadsense_camera/` | Camera board: not used in the current build | Hardware lead |
 | `api/ingest.js` | `POST /api/ingest`: the ESP32 sends data here | Software lead |
 | `api/data.js`, `api/config.js` | What the dashboard loads | Software lead |
 | `lib/store.js` | Talks to Supabase, or uses demo data if Supabase is not set up | Software lead |
