@@ -151,7 +151,7 @@ void brainJob(void*) {
 
 // Hands one line to the upload job, which sends it or stores it.
 void save(const char* line) {
-  Serial.print(line);
+  if (line[0] != 'R') Serial.print(line);          // the place every 2 s would only push the potholes off the screen
   if (line[0] == 'N') return;
   char full[LINE_MAX_CHARS] = {};
   strlcpy(full, line, sizeof(full));
@@ -170,6 +170,8 @@ Track track;
 HardwareSerial gpsWire(2);
 uint32_t lastGpsByte = 0, lastReading = 0, lastStatus = 0, potholes = 0, breakers = 0, noPlace = 0;
 int movesSeen = 0;
+char lastFound[60] = "nothing yet";
+uint32_t lastFoundMs = 0;
 volatile uint32_t storedBytes = 0;                 // kept inside the ESP32, still to be sent
 
 void readGps() {
@@ -210,9 +212,11 @@ void handleEvent(const RoadEvent& e) {
   else breakers++;
   eventLine(line, realTime(e.joltMs), place, e.peakG, e.kind == BREAKER, e.sure, e.depthMm, 0);   // 0 = no photo
   save(line);
-  if (e.kind == BREAKER) Serial.printf("N,>>> SPEED BUMP%s\n", e.sure ? "" : ", not sure");
-  else if (e.depthMm > 0) Serial.printf("N,>>> POTHOLE %.1f cm deep%s\n", e.depthMm / 10.0, e.sure ? "" : ", not sure: no jolt felt");
-  else Serial.println("N,>>> POTHOLE, depth not measured");
+  if (e.kind == BREAKER) snprintf(lastFound, sizeof(lastFound), "SPEED BUMP%s", e.sure ? "" : ", not sure");
+  else if (e.depthMm > 0) snprintf(lastFound, sizeof(lastFound), "POTHOLE %.1f cm deep%s", e.depthMm / 10.0, e.sure ? "" : ", not sure: no jolt felt");
+  else snprintf(lastFound, sizeof(lastFound), "POTHOLE, depth not measured");
+  lastFoundMs = lastStatus = millis();             // and no status for the next 10 seconds, so this stays on the screen
+  Serial.printf("\n**************************************\n>>> %s\n**************************************\n\n", lastFound);
 }
 
 // Which motion sensor answered. They all work the same here.
@@ -249,19 +253,52 @@ void light() {
 }
 
 void printStatus() {
-  Serial.printf("N,status,problem=%d,sensor=%s,speed=%.1f,laser=%d,normal=%d,up=%.2f,level=%d,shaking=%.3f,sats=%lu,gps_wire=%s,clock=%d,"
-                "potholes=%lu,breakers=%lu,no_place=%lu,online=%d,waiting=%u,store=%d,stored_kb=%lu,uploaded=%lu,http=%d,imu_fails=%lu,laser_fails=%lu,lost=%lu,late=%lu,free=%lu\n",
-                problem(), sensorName(), (float)brain.speed, (int)lastMm, brain.normalMm(), brain.upNow, brain.level, brain.usualShaking(),
-                (unsigned long)gps.satellites.value(), !lastGpsByte || millis() - lastGpsByte > 3000 ? "silent" : "ok", clockOffset != 0,
-                (unsigned long)potholes, (unsigned long)breakers, (unsigned long)noPlace, (int)online, (unsigned)uxQueueMessagesWaiting(lineQueue),
-                (int)storeOk, (unsigned long)(storedBytes / 1024), (unsigned long)uploaded, (int)lastHttp,
-                (unsigned long)imuFails, (unsigned long)laserFails, (unsigned long)lost, (unsigned long)late, (unsigned long)ESP.getFreeHeap());
+  static const char* const MEANING[] = {"all fine", "no location yet", "motion sensor not answering", "no hotspot or website (still detecting)",
+                                        "laser not answering", "box has come loose"};
+  int p = problem();
+  Serial.println("\n---------- status ----------");
+  Serial.printf("problem    = %d  (%s)\n", p, MEANING[p]);
+  Serial.printf("sensor     = %s\n", sensorName());
+  Serial.printf("laser      = %d mm\n", (int)lastMm);
+  Serial.printf("normal     = %d mm%s\n", brain.normalMm(), brain.normalMm() < 0 ? "  (still learning: keep it still)" : "");
+  Serial.printf("up         = %.2f g\n", brain.upNow);
+  Serial.printf("level      = %d\n", brain.level);
+  Serial.printf("potholes   = %lu\n", (unsigned long)potholes);
+  Serial.printf("breakers   = %lu\n", (unsigned long)breakers);
+  if (lastFoundMs) Serial.printf("last found = %s, %lu s ago\n", lastFound, (unsigned long)((millis() - lastFoundMs) / 1000));
+  else Serial.printf("last found = %s\n", lastFound);
+  Serial.println("--- website ---");
+  Serial.printf("online     = %d\n", (int)online);
+  Serial.printf("clock      = %d\n", clockOffset != 0);
+  Serial.printf("http       = %d\n", (int)lastHttp);
+  Serial.printf("uploaded   = %lu\n", (unsigned long)uploaded);
+  Serial.printf("waiting    = %u\n", (unsigned)uxQueueMessagesWaiting(lineQueue));
+  Serial.printf("stored_kb  = %lu\n", (unsigned long)(storedBytes / 1024));
+  Serial.println("----------------------------");
 }
 
-// Type in the Serial Monitor:  s = status    p = pretend pothole (tests the upload)    d = show what is still stored
+// Everything else, for finding a fault.
+void printMore() {
+  Serial.println("\n---------- more ----------");
+  Serial.printf("speed       = %.1f km/h\n", (float)brain.speed);
+  Serial.printf("shaking     = %.3f g\n", brain.usualShaking());
+  Serial.printf("sats        = %lu\n", (unsigned long)gps.satellites.value());
+  Serial.printf("gps_wire    = %s\n", !lastGpsByte || millis() - lastGpsByte > 3000 ? "silent" : "ok");
+  Serial.printf("no_place    = %lu\n", (unsigned long)noPlace);
+  Serial.printf("store       = %d\n", (int)storeOk);
+  Serial.printf("imu_fails   = %lu\n", (unsigned long)imuFails);
+  Serial.printf("laser_fails = %lu\n", (unsigned long)laserFails);
+  Serial.printf("lost        = %lu\n", (unsigned long)lost);
+  Serial.printf("late        = %lu\n", (unsigned long)late);
+  Serial.printf("free        = %lu\n", (unsigned long)ESP.getFreeHeap());
+  Serial.println("--------------------------");
+}
+
+// Type in the Serial Monitor:  s = status    m = more values    p = pretend pothole (tests the upload)    d = show what is still stored
 void readKeyboard() {
   int c = Serial.read();
   if (c == 's') printStatus();
+  if (c == 'm') printMore();
   if (c == 'd') showStored = true;
   if (c == 'p') {
     RoadEvent e = {POTHOLE, false, millis() - 1000, millis() - 500, 0.5f, -1, 0};
@@ -331,7 +368,7 @@ void loop() {
     snprintf(line, sizeof(line), "N,box moved %d times,%.6f,%.6f%s\n", movesSeen, f.lat, f.lng, brain.loose() ? ",CHECK MOUNTING: stopped logging potholes" : "");
     save(line);
   }
-  if (now - lastStatus > 10000) { lastStatus = now; printStatus(); }
+  if (millis() - lastStatus > 10000) { lastStatus = millis(); printStatus(); }
   delay(2);
 }
 

@@ -22,7 +22,7 @@ The code compiles with the real ESP32 compiler and was tried in an ESP32 emulato
 | Laser to track | 6 to 10 cm. Under 4 cm the laser cannot measure, and a bump brings it closer |
 | Speed | 1 metre in 3 to 5 seconds. At most 1 metre in 2 seconds |
 
-Put the cart on flat track and keep it still for 3 seconds after switching on, until the status line shows a `normal=` distance. If it is pushed back over the pothole, that counts as a second hit. On the website all hits are at one place, because there is no GPS indoors.
+Put the cart on flat track and keep it still for 3 seconds after switching on, until `normal` in the status shows a distance. If it is pushed back over the pothole, that counts as a second hit. On the website all hits are at one place, because there is no GPS indoors.
 
 On a real vehicle set `SMALL_CART` and `TEST_WITHOUT_GPS` to `false`. The rest of this page is about that, where the two differ.
 
@@ -75,7 +75,7 @@ The hotspot must be **2.4 GHz**. On an iPhone switch on *Maximise Compatibility*
 
 ## First test: one part at a time
 
-Open the Serial Monitor at 115200. A `status` line comes every 10 seconds (or type `s`).
+Open the Serial Monitor at 115200. A status block comes every 10 seconds (or type `s`), with one value on each line. Type `m` for more values, such as `sats` and `store`.
 
 | Step | Connect | Good when |
 |---|---|---|
