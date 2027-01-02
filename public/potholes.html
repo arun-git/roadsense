@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoadSense potholes</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="potholes.css">
+</head>
+<body class="pp">
+<header class="bar">
+  <div class="brand">
+    <strong>RoadSense potholes</strong>
+    <span class="pill" id="live" role="status">Connecting…</span>
+    <a href="index.html">Bus sharing dashboard</a>
+  </div>
+  <div class="actions">
+    <button class="btn" id="addBtn">Add a pothole</button>
+    <button class="btn ghost" id="importBtn">Load memory card or photos</button>
+    <button class="btn ghost" id="tryBtn">Try a pretend pothole</button>
+    <button class="btn ghost" id="exportBtn">Download table</button>
+  </div>
+</header>
+<p class="notice" id="notice" role="alert" hidden></p>
+
+<div class="counts" id="counts"></div>
+
+<main class="desk" id="desk">
+  <section class="side" aria-label="Potholes, most urgent first">
+    <div class="filters">
+      <input id="search" type="search" placeholder="Search a place or bus" aria-label="Search a place or bus">
+      <select id="sort" aria-label="Sort by">
+        <option value="priority">Most urgent first</option>
+        <option value="hits">Most detected first</option>
+        <option value="depth">Deepest first</option>
+        <option value="new">Newest first</option>
+      </select>
+      <label class="check"><input type="checkbox" id="showSim" checked> Show simulated potholes</label>
+    </div>
+    <ol class="list" id="list"></ol>
+  </section>
+  <section class="mapwrap">
+    <div id="map"></div>
+    <div class="views" id="views" role="group" aria-label="What the map shows"></div>
+    <p class="mapsay" id="mapSay" role="status" hidden></p>
+    <div class="legend" id="legend"></div>
+    <div class="placing" id="placing" hidden>
+      <span>Tap the map where the pothole is</span>
+      <button class="btn small" id="hereBtn">Use my location</button>
+      <button class="btn small ghost" id="placeCancel">Cancel</button>
+    </div>
+  </section>
+  <aside class="detail" id="detail" aria-label="Pothole details" hidden></aside>
+</main>
+
+<details class="more">
+  <summary>How the priority is worked out, and settings</summary>
+  <p>Every detection of the same pothole adds 10 points, so a pothole that keeps being hit climbs the list. Depth adds up to 30, a hard jolt up to 20, each extra bus 5, and a pothole that comes back after a repair 25. Urgent is 100 points or more, high 60, medium 35.</p>
+  <p><label for="radius">Detections within <b id="radiusText"></b> of each other are the same pothole.</label>
+  <input type="range" id="radius" min="2" max="40" step="1"></p>
+  <p class="muted">GPS is only right to within about 3 to 10 metres. A smaller number can split one pothole into several. This setting changes what you see in this browser, never the saved data.</p>
+</details>
+
+<dialog id="addDialog"><form id="addForm" novalidate>
+  <h2>Add a pothole</h2>
+  <p class="muted" id="addWhere"></p>
+  <label>Depth in cm <input name="depth" type="number" inputmode="decimal" min="0.5" max="100" step="0.5" placeholder="Leave empty if not measured"></label>
+  <label>Added from <select name="bus" class="busSelect"></select></label>
+  <label>Photo <input name="photo" type="file" accept="image/*"></label>
+  <p class="err" role="alert"></p>
+  <div class="row"><button class="btn" type="submit">Save pothole</button><button class="btn ghost" type="button" data-close>Cancel</button></div>
+</form></dialog>
+
+<dialog id="importDialog"><form method="dialog">
+  <h2>Load memory card or photos</h2>
+  <p>Take the files from the <code>rides</code> folder (main card) or the <code>photos</code> folder (camera card). Photo 57 finds pothole 57 by itself. Loading the same file twice does no harm.</p>
+  <label>Which box are these from? <select class="busSelect" id="importBus"></select></label>
+  <div class="drop" id="drop">
+    <p>Drop files or a folder here</p>
+    <div class="row"><label class="btn">Choose files<input type="file" id="files" multiple accept=".csv,.jpg,.jpeg" hidden></label>
+    <label class="btn ghost">Choose a folder<input type="file" id="folder" webkitdirectory hidden></label></div>
+  </div>
+  <div id="importLog" role="status"></div>
+  <div class="row"><button class="btn ghost" data-close type="button">Close</button></div>
+</form></dialog>
+
+<dialog id="keyDialog"><form id="keyForm">
+  <h2>Team key</h2>
+  <p>Only your team can change potholes. Type the <code>INGEST_KEY</code> of this website. You only need to do this once in this browser.</p>
+  <label>Key <input name="key" type="password" autocomplete="off" required></label>
+  <div class="row"><button class="btn" type="submit">Continue</button><button class="btn ghost" type="button" data-close>Cancel</button></div>
+</form></dialog>
+
+<dialog id="photoDialog"><img alt="" id="bigPhoto"><div class="row"><button class="btn" type="button" data-close>Close</button></div></dialog>
+
+<input type="file" id="onePhoto" accept="image/*" hidden>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script type="module" src="js/potholes.js"></script>
+</body>
+</html>

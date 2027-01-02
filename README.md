@@ -10,15 +10,20 @@ School buses as road sensors. An ESP32 on each bus feels potholes and logs slow 
 
 | Folder / file | What it does | Who owns it |
 | --- | --- | --- |
-| `firmware/roadsense_esp32/` | Arduino sketch: reads MPU6050 + GPS, detects potholes, posts to the API | Hardware lead |
+| `firmware/roadsense_esp32/` | Main board: motion, laser, GPS, memory card, model, upload ([wiring and first test](firmware/README.md)) | Hardware lead |
+| `firmware/roadsense_camera/` | Camera board: saves a photo of each pothole | Hardware lead |
 | `api/ingest.js` | `POST /api/ingest`: the ESP32 sends data here | Software lead |
 | `api/data.js`, `api/config.js` | What the dashboard loads | Software lead |
 | `lib/store.js` | Talks to Supabase, or uses demo data if Supabase is not set up | Software lead |
-| `supabase/migrations/001_schema.sql` | Database tables, two views, security rules | Software lead |
+| `api/potholes.js`, `api/photo.js` | What the pothole dashboard loads and saves, and the photos | Software lead |
+| `public/potholes.html`, `public/js/potholes.js`, `public/js/spots.js` | The pothole dashboard, and the priority rule | Software lead |
+| `supabase/migrations/` | Database tables, two views, security rules. Run them in order | Software lead |
 | `supabase/seed.sql` | Simulated demo rows (generated) | Data lead |
 | `public/` | The dashboard (HTML, CSS, JS) | Software lead |
 | `public/js/analysis.js` | Shared stretches, bus sharing plan, road health score | Data and pitch lead |
 | `public/js/basemap.js`, `data/world.mjs` | Road sketch, simulated schools, buses and routes | Data and pitch lead |
+| `ml/` | Trains the pothole vs speed-breaker model ([guide](ml/README.md)) | Data lead |
+| `firmware/roadsense_recorder/` | Arduino sketch that records rides for training | Hardware lead |
 | `scripts/` | Local server, seed generator, fake bus, tests | Everyone |
 
 ## Run it on your laptop (5 minutes, no accounts)
@@ -30,7 +35,7 @@ npm install
 npm run dev          # open http://localhost:3000
 ```
 
-With no Supabase settings it runs in **demo mode**: simulated data, and anything posted to `/api/ingest` is kept in memory until you stop the server.
+With no Supabase settings it runs in **demo mode**: simulated data, plus anything posted to it. Potholes, photos and repair status are kept in the folder `local-data/`, so a restart loses nothing. To start empty again, stop the server and delete that folder.
 
 In a second terminal, pretend to be a bus:
 
@@ -39,6 +44,17 @@ npm run fake-bus                 # BUS-A1 drives its route; watch the yellow dot
 node scripts/fake-bus.mjs BUS-F2 # another bus
 npm test                         # checks the analysis still works
 ```
+
+## The pothole dashboard
+
+Open http://localhost:3000/potholes. Every pothole with its photo, depth, place, times and priority, on a map and in a list. New detections appear by themselves within about 5 seconds.
+
+- **The same pothole again:** detections within 15 m are one pothole (GPS is not more exact than that). Each one adds 10 priority points. Depth adds 3 per cm up to 30, the jolt up to 20, each extra bus 5, and a pothole that comes back after a repair 25. Urgent is 100 or more, high 60, medium 35. The rule is in `public/js/spots.js`.
+- **Photos** arrive over Wi-Fi if the camera board has a `secrets.h` too. Otherwise press *Load memory card or photos* and choose the camera card's `photos` folder: `57.jpg` finds pothole 57 by itself.
+- **No Wi-Fi that day?** Load the main card's `rides` folder the same way. Loading a file twice does no harm.
+- **Shops and places** (the switch on the map) shows what is around a pothole. With a Google Maps key these are Google's own shops, and there is a satellite view too. Without a key they come from OpenStreetMap, which knows fewer shops. Every pothole also links to Google Street View.
+- **Try a pretend pothole** shows how it works. Pretend potholes are labelled simulated and never mix with real ones.
+- Changing anything needs the team key (`INGEST_KEY`). Without one set on your laptop it works straight away. Anyone with the web address can see the photos, so check them for faces and number plates.
 
 ## Run everything locally with Supabase in Docker
 
@@ -71,7 +87,7 @@ Useful: `npm run db:reset` wipes the database and reloads the seed. `npm run db:
 
 1. Create a free project at [supabase.com](https://supabase.com). Region: Mumbai (ap-south-1) is closest.
 2. Open **SQL Editor**, paste all of `supabase/migrations/001_schema.sql`, press Run.
-3. Paste all of `supabase/seed.sql` and Run (about 600 KB; if the editor complains, use `psql "<connection string>" -f supabase/seed.sql`).
+3. Do the same with `002_depth_and_photos.sql` and then `003_photos_and_status.sql`. Then paste all of `supabase/seed.sql` and Run (about 600 KB; if the editor complains, use `psql "<connection string>" -f supabase/seed.sql`).
 4. **Project Settings → API**: copy the Project URL and the `service_role` key.
 5. Make `.env.local` from `.env.example` and fill in `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and an `INGEST_KEY` (any long random word). Restart `npm run dev`. The pill at the top now says "Live: Supabase".
 
@@ -101,7 +117,7 @@ If the key is missing or Google rejects it, the dashboard falls back to OpenStre
 
 ## The ESP32
 
-Open `firmware/roadsense_esp32/roadsense_esp32.ino` in Arduino IDE. Install the libraries listed at the top, set WiFi, `SERVER_URL`, `DEVICE_KEY` (= `INGEST_KEY`) and `BUS_ID`. Set `TEST_WITHOUT_GPS = true` to test indoors. Tune `POTHOLE_G` on the cardboard bump track: too low and every speed breaker counts, too high and small potholes are missed.
+Open `firmware/roadsense_esp32/roadsense_esp32.ino` in Arduino IDE. Install the libraries listed at the top, copy `secrets.example.h` to `secrets.h` and fill in Wi-Fi, `SERVER_URL`, `DEVICE_KEY` (= `INGEST_KEY`) and `BUS_ID`. Everything else you may want to change is in `config.h`. **Wiring, the first test part by part, and what each blink means: [firmware/README.md](firmware/README.md).**
 
 `BUS_ID` must exist in the `buses` table. To add your own bus, run in Supabase:
 
@@ -120,11 +136,15 @@ values ('BUS-OURS-1', 'SCH-OURS', 'Route 1', 40, 30, false);
 {
   "bus_id": "BUS-A1",
   "readings": [{ "recorded_at": "2026-12-10T02:05:10Z", "lat": 12.91, "lng": 77.69, "speed_kmh": 18.5, "accel_z_g": 1.02 }],
-  "potholes": [{ "recorded_at": "2026-12-10T02:05:12Z", "lat": 12.91, "lng": 77.69, "peak_g": 0.95, "speed_kmh": 17 }]
+  "potholes": [{ "recorded_at": "2026-12-10T02:05:12Z", "lat": 12.91, "lng": 77.69, "peak_g": 0.95, "speed_kmh": 17, "kind": "pothole", "sure": true, "depth_mm": 80, "photo": 57 }]
 }
 ```
 
-`recorded_at` is optional (server time is used). Up to 500 rows per list. Points must be inside a box around Bengaluru.
+`recorded_at` is optional (server time is used). Up to 500 rows per list. `kind` (`pothole` or `breaker`), `sure`, `depth_mm` and `photo` are optional. Rows that make no sense, or lie outside a box around Bengaluru, are left out and counted in `skipped`. Sending the same row twice is harmless.
+
+`"simulated": true` next to `bus_id` keeps pretend data labelled as simulated.
+
+`POST /api/photo?key=BUS-A1/57` with a JPEG as the body (`Content-Type: application/octet-stream`) saves the photo of pothole 57 from BUS-A1. `GET` with the same key returns it. `GET /api/potholes` returns every detection, the photos we have and the repair status.
 
 `GET /api/data` returns schools, buses, routes, `pothole_spots`, `congestion_cells`, `recent_events`, `live_buses`.
 
@@ -132,7 +152,7 @@ values ('BUS-OURS-1', 'SCH-OURS', 'Route 1', 40, 30, false);
 
 All in `public/js/analysis.js`; the numbers to play with are in `DEFAULTS`.
 
-- **Pothole spot:** jolts within about 11 to 15 m are one pothole. Confirmed after 2 hits. Severity by peak g: low < 0.8, medium < 1.2, high ≥ 1.2.
+- **Pothole spot:** jolts within about 11 to 15 m are one pothole. Confirmed after 2 hits, or when jolt and laser agree. Severity: high from 1.2 g or 8 cm, medium from 0.8 g or 5 cm. Speed breakers are saved but not drawn.
 - **Slow traffic:** share of GPS readings under 10 km/h in each ~110 m square, 6:00 to 9:30 am.
 - **Shared stretch:** each route is turned into a chain of ~165 m grid squares. Buses from 2+ schools that cross the same squares in the same direction within 20 minutes share that stretch.
 - **Merge:** two buses whose routes are at least half shared, schools ≤ 3 km apart by road, start times ≤ 25 minutes apart, and all students fit in the bigger bus. Saved km = shared km − drive between the schools.
@@ -143,7 +163,7 @@ To change the simulation (more schools, different timings), edit `data/world.mjs
 
 ## Ideas to extend
 
-- Pothole vs speed-breaker classifier (small ML model on the accelerometer trace): the stretch goal in the brief.
+- Pothole vs speed-breaker classifier: a first version is in [`ml/`](ml/README.md) and runs in the main sketch. Next: record your own rides and retrain.
 - Replay a real recorded ride on the map.
 - Supabase Realtime instead of polling every 5 seconds.
 - Flood / water-level sensor (deferred).

@@ -1,0 +1,124 @@
+// Made by ml/train.py. Do not edit by hand: run train.py again.
+//
+//   RoadModel road;
+//   ... 50 times a second, sensor flat, values in g (z is about 1 when still):
+//   int what = road.push(ax, ay, az);     // ROAD_NOTHING almost always
+//   if (what == ROAD_POTHOLE) { ... road.peakG ... }
+//
+// Make it a global variable, not a local one: it uses about 19 KB of memory.
+// The answer comes 0.6 to 1.3 seconds after the jolt.
+#pragma once
+#include <math.h>
+
+enum { ROAD_NOTHING = -1, ROAD_SMOOTH = 0, ROAD_POTHOLE = 1, ROAD_BREAKER = 2 };
+
+const int RM_NETS = @NETS@, RM_COUNT = @COUNT@, RM_WIN = 64, RM_HALF = 32;
+const int RM_LAYERS = 4;
+const float RM_POTHOLE_BOOST = @BOOST@;
+const int RM_CH[RM_LAYERS + 1] = {5, 16, 32, 32, 32};
+static const float RM_WEIGHTS[RM_NETS][RM_COUNT] = {
+@WEIGHTS@
+};
+
+class RoadModel {
+ public:
+  float peakG = 0;        // size of the last jolt
+  float usual = 0.01f;    // this vehicle's usual shaking
+  int peakAgo = 0;        // how many readings ago the last jolt was at its hardest
+
+  // Forget everything, for example after a gap in the readings.
+  void reset() { n = 0; start = -1; sum = count = 0; nextLook = RM_HALF; }
+
+  int push(float ax, float ay, float az) {
+    int now = n % SIZE;
+    x[now] = ax; y[now] = ay; z[now] = az;
+    sum = sum * KEEP + fabsf(az - 1);
+    count = count * KEEP + 1;
+    avg[now] = sum / count;
+    // usual shaking half a second ago, so a jolt does not hide itself
+    bg[now] = fmaxf(n >= LAG ? avg[(n - LAG) % SIZE] : avg[0], 0.01f);
+    usual = bg[now];
+    long i = n++;
+
+    if (start < 0) {
+      if (i >= nextLook && fabsf(az - 1) > fmaxf(0.12f, 3.5f * bg[now])) start = i;
+      if (start < 0) return ROAD_NOTHING;
+    }
+    if (i < start + RM_HALF - 1) return ROAD_NOTHING;
+    if (i == start + RM_HALF - 1) {             // find the top of the jolt
+      peak = start;
+      for (long k = start; k <= i; k++) if (fabsf(z[k % SIZE] - 1) > fabsf(z[peak % SIZE] - 1)) peak = k;
+    }
+    if (i < peak + RM_HALF - 1) return ROAD_NOTHING;
+    start = -1;
+    nextLook = peak + 50;                       // one pothole, not ten
+    peakG = fabsf(z[peak % SIZE] - 1);
+    peakAgo = i - peak;
+    return classify(peak - RM_HALF, bg[peak % SIZE]);
+  }
+
+ private:
+  static const int SIZE = 128, LAG = 25;
+  static constexpr float KEEP = 1 - 2.0f / 1001;
+  float x[SIZE], y[SIZE], z[SIZE], avg[SIZE], bg[SIZE];
+  float sum = 0, count = 0;
+  long n = 0, start = -1, peak = 0, nextLook = RM_HALF;
+  float in[32][RM_WIN], out[32][RM_WIN];
+
+  int classify(long first, float b) {
+    float mx = 0, my = 0, total[3] = {0, 0, 0};
+    for (int k = 0; k < RM_WIN; k++) { mx += x[(first + k) % SIZE] / RM_WIN; my += y[(first + k) % SIZE] / RM_WIN; }
+    for (int net = 0; net < RM_NETS; net++) {
+      for (int k = 0; k < RM_WIN; k++) {
+        int s = (first + k) % SIZE;
+        float up = z[s] - 1, dx = x[s] - mx, dy = y[s] - my, side = sqrtf(dx * dx + dy * dy + 1e-8f);
+        in[0][k] = up * 5; in[1][k] = side * 5; in[2][k] = up / b / 6; in[3][k] = side / b / 6;
+        in[4][k] = logf(b) * 0.5f + 1.5f;
+      }
+      runNet(RM_WEIGHTS[net], total);
+    }
+    total[ROAD_POTHOLE] *= RM_POTHOLE_BOOST;    // a missed pothole is worse than a wrong alarm
+    int best = 0;
+    for (int c = 1; c < 3; c++) if (total[c] > total[best]) best = c;
+    return best;
+  }
+
+  void runNet(const float* w, float* total) {
+    int len = RM_WIN;
+    for (int l = 0; l < RM_LAYERS; l++) {
+      int a = RM_CH[l], c = RM_CH[l + 1];
+      const float* bias = w + c * a * 3;
+      for (int o = 0; o < c; o++)
+        for (int k = 0; k < len; k += 2) {
+          float top = 0;                        // relu + keep the bigger of two neighbours
+          for (int t = k; t < k + 2; t++) {
+            float v = bias[o];
+            for (int i = 0; i < a; i++) {
+              const float* f = w + (o * a + i) * 3;
+              if (t > 0) v += f[0] * in[i][t - 1];
+              v += f[1] * in[i][t];
+              if (t < len - 1) v += f[2] * in[i][t + 1];
+            }
+            if (v > top) top = v;
+          }
+          out[o][k / 2] = top;
+        }
+      len /= 2;
+      for (int o = 0; o < c; o++) for (int k = 0; k < len; k++) in[o][k] = out[o][k];
+      w = bias + c;
+    }
+    const int C = RM_CH[RM_LAYERS];
+    float score[3], biggest = -1e9f, sumExp = 0;
+    for (int c = 0; c < 3; c++) {
+      score[c] = w[3 * 2 * C + c];
+      for (int o = 0; o < C; o++) {
+        float mean = 0, top = -1e9f;
+        for (int k = 0; k < len; k++) { mean += in[o][k] / len; if (in[o][k] > top) top = in[o][k]; }
+        score[c] += w[c * 2 * C + o] * mean + w[c * 2 * C + C + o] * top;
+      }
+      if (score[c] > biggest) biggest = score[c];
+    }
+    for (int c = 0; c < 3; c++) { score[c] = expf(score[c] - biggest); sumExp += score[c]; }
+    for (int c = 0; c < 3; c++) total[c] += score[c] / sumExp;
+  }
+};
