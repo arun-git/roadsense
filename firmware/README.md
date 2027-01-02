@@ -9,6 +9,23 @@
 
 The code compiles with the real ESP32 compiler and was tried in an ESP32 emulator with pretend sensors. **It has not run on real parts yet, and not on real Wi-Fi.** Expect to fix something on the first day, most likely a wire.
 
+## The small cart (how it is set now)
+
+`SMALL_CART` in `config.h` is `true`: the box (21 x 15 x 6 cm) stands on little wheels and is pushed over a track. The rules are in `cart.h`. The laser decides: track further away = pothole, closer = speed bump. A jolt at the same moment makes it "sure". The trained model is not used, because it only knows real vehicles.
+
+| What | Size |
+|---|---|
+| Smallest hole or bump that counts | 1 cm (`CART_MIN_MM`). Build 1.5 to 2 cm to be safe |
+| Pothole | about 2 cm deep, 8 to 12 cm long, wide enough to lie under the wheels and the laser |
+| Speed bump | about 2 cm high, 5 to 8 cm long, over the whole width |
+| Flat track | 50 cm before the pothole, 60 cm between pothole and bump, 50 cm at the end |
+| Laser to track | 6 to 10 cm. Under 4 cm the laser cannot measure, and a bump brings it closer |
+| Speed | 1 metre in 3 to 5 seconds. At most 1 metre in 2 seconds |
+
+Put the cart on flat track and keep it still for 3 seconds after switching on, until the status line shows a `normal=` distance. If it is pushed back over the pothole, that counts as a second hit. On the website all hits are at one place, because there is no GPS indoors.
+
+On a real vehicle set `SMALL_CART` and `TEST_WITHOUT_GPS` to `false`. The rest of this page is about that, where the two differ.
+
 ## How the parts work together
 
 1. 50 times a second the main board reads the motion sensor and the laser.
@@ -49,7 +66,7 @@ GPIO5, 18, 19, 23 and 27 stay empty. There is no fuse, so let a mentor check the
 2. Library Manager: **VL53L1X by Pololu** and **TinyGPSPlus by Mikal Hart**.
 3. In `roadsense_esp32/`, open `secrets.h` (if it is not there, copy `secrets.example.h` and call the copy `secrets.h`). Fill in the hotspot name and password. It never goes to GitHub.
 4. Set `SERVER_URL` to `http://` + your laptop's number + `:3000/api/ingest`. On a Mac, join the laptop to the same hotspot and type `ipconfig getifaddr en0` in Terminal to see the number. It can change, so check it again on the day.
-5. In `config.h`, set `LASER_BEHIND_WHEEL_M` to the distance you measured.
+5. On a real vehicle only: in `config.h`, set `LASER_BEHIND_WHEEL_M` to the distance you measured.
 6. Board: *DOIT ESP32 DEVKIT V1*. Unplug the battery, plug in USB, press Upload. If it says "Connecting..." for long, hold the BOOT button.
 
 The hotspot must be **2.4 GHz**. On an iPhone switch on *Maximise Compatibility*, on Android choose the 2.4 GHz band.
@@ -72,7 +89,7 @@ Open the Serial Monitor at 115200. A `status` line comes every 10 seconds (or ty
 
 The very first start prints red `littlefs` errors ("Corrupted", "mount failed"). That is normal: the memory is empty and is being prepared. `store=1` means it worked.
 
-**Indoors or on the cart** there is no GPS. Set `TEST_WITHOUT_GPS` to `true` and `TEST_SPEED_KMH` to the real speed (time the cart over a measured distance). It then needs Wi-Fi once, to learn the time. Set it back to `false` before a real ride.
+**Indoors or on the cart** there is no GPS, so `TEST_WITHOUT_GPS` is `true`. It then needs Wi-Fi with internet once, to learn the time. Wait for `clock=1`. Set it back to `false` before a real ride.
 
 ## What the lights say
 
@@ -120,7 +137,8 @@ The very first start prints red `littlefs` errors ("Corrupted", "mount failed").
 ## Tests on a laptop
 
 ```bash
-g++ -O2 -o /tmp/t firmware/tests/test_brain.cpp && /tmp/t
+g++ -O2 -o /tmp/t firmware/tests/test_brain.cpp && /tmp/t                  # real vehicle
+g++ -O2 -std=c++17 -o /tmp/c firmware/tests/test_cart.cpp && /tmp/c        # small cart
 ```
 
 `log.h`, `imu.h` and `pothole_model.h` exist in more than one folder because the Arduino IDE only looks in the sketch's own folder. After changing one, copy it. `npm test` checks that they are the same.

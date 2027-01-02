@@ -28,14 +28,16 @@
 #endif
 #include <esp_task_wdt.h>
 
+#include <type_traits>
 #include "brain.h"
+#include "cart.h"
 #include "config.h"
 #include "imu.h"
 #include "log.h"
 
 // ---------- shared between the jobs ----------
 void uploadJob(void*);
-RoadBrain brain;
+std::conditional_t<SMALL_CART, CartBrain, RoadBrain> brain;   // the cart has its own rules, see cart.h
 QueueHandle_t sampleQueue, eventQueue, lineQueue;  // sensor -> brain, brain -> loop, loop -> upload
 volatile bool imuOk = false, laserOk = false, storeOk = false, uploading = false;
 volatile bool online = false;                      // hotspot found and the website answers
@@ -67,7 +69,8 @@ bool startLaser() {
   laser.setTimeout(60);
   if (!laser.init()) return false;
   laser.setDistanceMode(VL53L1X::Short);           // up to 1.3 m, and copes best with sunlight
-  laser.setROISize(8, 8);                          // look at a smaller patch of road
+  if (SMALL_CART) laser.setROISize(4, 4);          // look at the smallest patch of road it can
+  else laser.setROISize(8, 8);
   if (!laser.setMeasurementTimingBudget(20000)) return false;
   laser.startContinuous(20);
   return true;
@@ -207,6 +210,9 @@ void handleEvent(const RoadEvent& e) {
   else breakers++;
   eventLine(line, realTime(e.joltMs), place, e.peakG, e.kind == BREAKER, e.sure, e.depthMm, 0);   // 0 = no photo
   save(line);
+  if (e.kind == BREAKER) Serial.printf("N,>>> SPEED BUMP%s\n", e.sure ? "" : ", not sure");
+  else if (e.depthMm > 0) Serial.printf("N,>>> POTHOLE %.1f cm deep%s\n", e.depthMm / 10.0, e.sure ? "" : ", not sure: no jolt felt");
+  else Serial.println("N,>>> POTHOLE, depth not measured");
 }
 
 // Which motion sensor answered. They all work the same here.
@@ -285,7 +291,7 @@ void setup() {
   gpsWire.begin(9600, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
 
   brain.laserBehindWheel = LASER_BEHIND_WHEEL_M;
-  brain.dipMm = DIP_MM;
+  brain.dipMm = SMALL_CART ? CART_MIN_MM : DIP_MM;
   brain.minSpeed = MIN_SPEED_KMH;
 
   sampleQueue = xQueueCreate(50, sizeof(Sample));                  // 1 second, while the model is thinking
